@@ -1,6 +1,6 @@
 @page "/licence"
 @layout layout
-<div class="callout"><strong>The licence file is what counts</strong><p>This page is a plain-language summary. The terms that apply are in the <code>LICENSE</code> file at the top of the repository. If they ever seem to disagree, the <code>LICENSE</code> file wins.</p></div>
+<div class="callout"><strong>The licence file holds the terms</strong><p>This page summarises the terms in the <code>LICENSE</code> file at the top of the repository, and its section on <a href="#your-apps">apps you build with ezweb</a> is the copyright holder's statement of how the Commons Clause applies to them.</p></div>
 
 <h2 id="terms">The terms</h2>
 <p>ezweb is licensed under the <strong>Apache License, Version 2.0</strong>, with the <strong>Commons Clause License Condition v1.0</strong> added. Copyright 2026 Aidan Heaslip.</p>
@@ -18,6 +18,15 @@
 <h2 id="may-not">What you may not do</h2>
 <p>The Commons Clause takes away the right to <strong>sell</strong> ezweb. In the clause's words, selling means providing to others, for a fee or other consideration, “a product or service whose value derives, entirely or substantially, from the functionality of the Software”. Its examples of fees include fees for hosting, consulting and support related to ezweb.</p>
 <p>Anyone who shares ezweb must pass the Commons Clause on with the Apache License, so the condition stays attached to every copy.</p>
+
+<h2 id="your-apps">Selling apps you build with ezweb</h2>
+<p><strong>You may sell what you build with ezweb.</strong> The copyright holder does not consider any of the following to be selling ezweb, and will not treat them as such:</p>
+<ul>
+  <li>selling an app or website you built with ezweb, or charging people to use it;</li>
+  <li>being paid to build an app or website with ezweb for someone else;</li>
+  <li>charging to host, run, maintain or support an app or website you built with ezweb.</li>
+</ul>
+<p>The difference is where the value comes from. An app's value comes from what was built with ezweb: its pages, features and content. What the Commons Clause rules out is selling something whose value is ezweb itself, such as a copy of the framework (renamed or not), a framework or toolkit made from it, or a paid ezweb hosting or support service.</p>
 <p>If you aren't sure whether something you plan counts as selling, ask by opening an issue on the GitHub repository before relying on it.</p>
 
 <h2 id="others">Other people's code</h2>
