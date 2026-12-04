@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # docs/ and examples/demo/ are separate CMake projects that pull the framework in with
+    # add_subdirectory(), so each gets its own configure, build and test.
+    name: ${{ matrix.dir == '.' && 'framework' || matrix.dir }} (${{ matrix.preset }})
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [., docs, examples/demo]
+        preset: [debug, release]
+        include:
+          - dir: .
+            preset: clang
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - name: Install build tools
+        working-directory: /
+        run: |
+          apt-get update
+          apt-get install -y build-essential cmake ninja-build pkg-config clang libllhttp-dev python3
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      # --no-tests=error: the smoke tests are only registered when CMake finds Python, so make a
+      # missing interpreter a failure rather than a silently empty test run.
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --no-tests=error
