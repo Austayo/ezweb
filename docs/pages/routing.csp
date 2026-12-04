@@ -1,0 +1,66 @@
+@page "/routing"
+@layout layout
+<h2 id="register">Registering a route</h2>
+<pre><code><span class="k">int</span> ez_route(ez_app *app, ez_method method, <span class="k">const char</span> *pattern, ez_handler fn, <span class="k">void</span> *ctx);</code></pre>
+<p>Call it from <code>setup</code>. <code>method</code> is one of <code>EZ_GET</code>, <code>EZ_HEAD</code>, <code>EZ_POST</code>, <code>EZ_PUT</code>, <code>EZ_PATCH</code>, <code>EZ_DELETE</code> or <code>EZ_OPTIONS</code>. <code>ctx</code> is passed to the handler unchanged on every request; it is how a handler gets at shared, read-only things such as configuration (the job dependency injection does in ASP.NET Core). It returns 0, or -1 for a pattern it can't accept or when out of memory.</p>
+<pre><code><span class="k">static int</span> show_job(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    <span class="k">const</span> config *cfg = ctx;
+    ez_str id;
+    ez_req_param(req, "id", &amp;id);      <span class="c">/* always present: the route requires it */</span>
+    ...
+    <span class="k">return</span> 0;
+}
+
+<span class="c">/* in setup: */</span>
+<span class="k">if</span> (ez_route(app, EZ_GET, "/jobs/:id", show_job, &amp;cfg) != 0)
+    <span class="k">return</span> -1;</code></pre>
+<p>Pages with <code>@@page</code> register themselves through the generated register function, in the order their files were given to the compiler. With <code>ez_add_pages</code> and a glob, that is alphabetical by path.</p>
+
+<h2 id="patterns">Patterns</h2>
+<table>
+  <thead><tr><th>Pattern</th><th>Matches</th><th>Doesn't match</th></tr></thead>
+  <tbody>
+    <tr><td><code>/</code></td><td><code>/</code></td><td>anything else</td></tr>
+    <tr><td><code>/jobs</code></td><td><code>/jobs</code></td><td><code>/jobs/</code>, <code>/jobs/7</code>, <code>/JOBS</code></td></tr>
+    <tr><td><code>/jobs/</code></td><td><code>/jobs/</code></td><td><code>/jobs</code></td></tr>
+    <tr><td><code>/jobs/:id</code></td><td><code>/jobs/7</code>, <code>/jobs/a%20b</code> (id = "a b")</td><td><code>/jobs/</code>, <code>/jobs/7/notes</code></td></tr>
+    <tr><td><code>/jobs/:id/notes/:n</code></td><td><code>/jobs/7/notes/2</code></td><td><code>/jobs/7/notes</code></td></tr>
+    <tr><td><code>/files/*rest</code></td><td><code>/files</code> (rest = ""), <code>/files/</code>, <code>/files/a/b%20c</code> (rest = "a/b%20c")</td><td><code>/filesx</code></td></tr>
+  </tbody>
+</table>
+<ul>
+  <li><strong>Literal segments</strong> must match exactly, including case. They are compared with the decoded path, so <code>/caf%C3%A9</code> matches the literal <code>/café</code>.</li>
+  <li><strong><code>:name</code></strong> matches one segment that isn't empty. Its value is percent-decoded. A decoded value can contain any byte, including <code>/</code> (from <code>%2F</code>), so check it before using it as a file name or in SQL.</li>
+  <li><strong><code>*name</code></strong> matches the rest of the path, zero or more segments, and must be the last segment. Its value is left percent-encoded, because decoding would make <code>a%2Fb</code> and <code>a/b</code> look the same.</li>
+  <li><strong>A trailing slash is significant.</strong> <code>/jobs</code> and <code>/jobs/</code> are different paths. Register the one your links use; if you want both, register both.</li>
+  <li>A pattern can have up to 32 segments and 16 parameters. Requests with more than 32 segments are refused with 414, and paths with broken percent-encoding with 400.</li>
+</ul>
+
+<h2 id="order">Order</h2>
+<p>Routes are tried in the order they were registered, and the first one whose pattern and method both match wins. There is no ranking by how specific a pattern is, which keeps the rule easy to predict: <strong>register specific routes before catch-alls.</strong></p>
+<pre><code>ez_route(app, EZ_GET, "/jobs/new", new_job_form, NULL);  <span class="c">/* first, or ":id" would take it */</span>
+ez_route(app, EZ_GET, "/jobs/:id", show_job, NULL);</code></pre>
+<p><code>ez_static()</code> registers an ordinary GET route, <code>prefix/*path</code>, so the same rule applies to static directories.</p>
+
+<h2 id="methods">Methods, HEAD, 404 and 405</h2>
+<ul>
+  <li><strong>HEAD</strong> is answered by the first GET route that matches, unless a HEAD route matches first. The handler runs as usual and the server sends the headers without the body.</li>
+  <li><strong>404 Not Found</strong> when no route's pattern matches the path.</li>
+  <li><strong>405 Method Not Allowed</strong> when a pattern matches but not for this method. The response carries an <code>Allow</code> header listing the methods that would work, for example <code>Allow: GET, HEAD, POST</code>.</li>
+  <li>Both errors go through middleware and the <a href="/responses#errors">status page</a>, so they get the site's layout and security headers.</li>
+</ul>
+<p>To accept several methods with one handler, register it once per method and check <code>ez_req_method(req)</code> inside. A page does the same with <code>@@page "/x" GET POST</code>.</p>
+
+<h2 id="params">Reading parameters</h2>
+<pre><code><span class="k">bool</span> ez_req_param(<span class="k">const</span> ez_req *req, <span class="k">const char</span> *name, ez_str *out);</code></pre>
+<p>Works for both <code>:name</code> and <code>*name</code>. Returns false if the matched route has no parameter by that name. The value is an <code>ez_str</code>: a pointer and a length, not NUL-terminated. It lives until the request ends. To use it with a C function that wants a NUL-terminated string, copy it into memory from <code>ez_req_alloc()</code> first.</p>
+<pre><code><span class="c">/* /jobs/:id where id must be a positive number */</span>
+ez_str s;
+ez_req_param(req, "id", &amp;s);
+<span class="k">long</span> id = 0;
+<span class="k">for</span> (size_t i = 0; i &lt; s.len; i++) {
+    <span class="k">if</span> (s.ptr[i] &lt; '0' || s.ptr[i] &gt; '9' || id &gt; 100000000)
+        <span class="k">return</span> ez_res_error(res, 404);
+    id = id * 10 + (s.ptr[i] - '0');
+}</code></pre>

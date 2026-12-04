@@ -1,0 +1,91 @@
+@page "/deploy"
+@layout layout
+<div class="callout warn"><strong>Trusted networks only, for now</strong><p>Until milestone 4 brings HTTPS and sessions, run ezweb on a local network you trust, and reach it from outside through a VPN such as WireGuard, never through a port opened to the internet.</p></div>
+
+<h2 id="build">A release build</h2>
+<pre><code>cmake --preset release
+cmake --build --preset release</code></pre>
+<p>The release preset optimises and hardens the build: <code>_FORTIFY_SOURCE=3</code>, stack protection, full RELRO, a position-independent executable, and control-flow protection where the processor has it (<code>-fcf-protection</code> on x86-64, <code>-mbranch-protection=standard</code> on Arm). Pages are compiled into the program, so what you deploy is the one executable plus its static directory.</p>
+
+<h2 id="systemd">Running under systemd</h2>
+<p>An example unit. It runs the server as an unprivileged account from the start, and gives it only the capability to use port 80, instead of starting as root and using <code>--user</code>:</p>
+<span class="file">/etc/systemd/system/myapp.service</span>
+<pre><code>[Unit]
+Description=My app (ezweb)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=myapp
+WorkingDirectory=/opt/myapp
+ExecStart=/opt/myapp/myapp --port 80
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+TimeoutStopSec=20
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/myapp
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+<pre><code>sudo useradd --system --no-create-home myapp
+sudo systemctl daemon-reload
+sudo systemctl enable --now myapp
+journalctl -u myapp -f          <span class="c"># the log: ezweb writes to standard error</span></code></pre>
+<ul>
+  <li><code>WorkingDirectory</code> matters because a relative static directory is relative to it.</li>
+  <li><code>TimeoutStopSec</code> should be longer than <code>--drain-timeout</code> (10 s) plus two seconds, so systemd doesn't kill workers that are still finishing.</li>
+  <li><code>ProtectSystem=strict</code> makes the whole file system read-only for the service except <code>ReadWritePaths</code>, which is where its data will live from milestone 3.</li>
+</ul>
+
+<h2 id="restart">Restarting</h2>
+<table>
+  <thead><tr><th>Command</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>systemctl reload myapp</code></td><td>Sends <code>SIGHUP</code>: a rolling restart. Fresh workers take over and the old ones finish their requests; nothing is dropped. The program and its setup stay the same.</td></tr>
+    <tr><td><code>systemctl restart myapp</code></td><td>Stops the server gracefully and starts it again. Needed to run a new build.</td></tr>
+    <tr><td><code>systemctl stop myapp</code></td><td>Graceful stop: workers finish their requests, up to the drain timeout.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="upgrade">Upgrading to a new build</h3>
+<ol>
+  <li>Copy the new executable next to the old one, then rename it into place (a rename is atomic, so nothing ever sees half a file).</li>
+  <li>Copy changed static files into the static directory. They are served as soon as they are there. Don't swap the directory itself; see <a href="/static#caching">Static files</a>.</li>
+  <li><code>systemctl restart</code>. In-flight requests finish first; new connections are refused for the moment between the old master closing the port and the new one opening it.</li>
+</ol>
+<p>That gap is usually a fraction of a second, but it isn't zero. Handing the listening socket from the old master to the new one, so that upgrades drop nothing either, isn't built yet.</p>
+
+<h2 id="arm">Building for Arm</h2>
+<p>Many small servers and boards are 64-bit Arm (aarch64). ezweb is plain C with one library dependency, so there are two ways to build for them. <strong>Neither has been tried yet;</strong> the first run on a Cortex-A72 board is planned.</p>
+<h3 id="native">On the Arm machine itself</h3>
+<p>On a 64-bit Debian (or Raspberry Pi OS) system, install the same packages as on <a href="/start#needs">Getting started</a> and build exactly as on x86-64. This is the simplest route for testing.</p>
+<h3 id="cross">Cross-compiling</h3>
+<p>The page compiler, <code>ez_cspc</code>, runs during the build, so it has to be built for the build machine first and passed in with <code>EZ_CSPC</code>:</p>
+<pre><code><span class="c"># 1. ez_cspc, for the build machine</span>
+cmake -S ezweb -B build/host -G Ninja
+cmake --build build/host --target ez_cspc
+
+<span class="c"># 2. the app, for aarch64, with Debian's cross compiler and arm64 libraries</span>
+sudo dpkg --add-architecture arm64 &amp;&amp; sudo apt update
+sudo apt install gcc-aarch64-linux-gnu libllhttp-dev:arm64
+PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig \
+cmake -S myapp -B build/arm64 -G Ninja \
+      -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+      -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+      -DEZ_CSPC=$PWD/build/host/ez_cspc
+cmake --build build/arm64</code></pre>
+<p>A Yocto recipe, for building ezweb into an embedded Linux image, is also planned. It needs the llhttp parser vendored into the source tree, which is still an open decision (see <a href="/roadmap#open">Roadmap</a>).</p>
+
+<h2 id="checklist">Before going live</h2>
+<ul>
+  <li>Bind to the address you mean (<code>--bind</code>): the LAN interface, or <code>127.0.0.1</code> behind a VPN endpoint.</li>
+  <li>Run as an account that owns nothing but the app's data. Never as root.</li>
+  <li>Set a <code>Content-Security-Policy</code> in middleware.</li>
+  <li>Keep secrets (API keys, passwords) out of the source tree and out of static directories. Read them in <code>setup</code> from a file only the service account can read.</li>
+  <li>Test on a spare machine, not the one holding real customer data.</li>
+</ul>

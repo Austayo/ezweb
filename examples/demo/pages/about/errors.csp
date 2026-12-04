@@ -1,0 +1,16 @@
+@page "/about/errors"
+@layout about/layout
+@{ ez_view_set(view, "title", "Error pages"); }
+<h1>Error pages</h1>
+<p class="lead">Every error the app sends gets the same page, with the site's layout: <code>pages/error.csp</code>, marked <code>@@status_page</code>.</p>
+<table>
+  <thead><tr><th>Try</th><th>What happens</th></tr></thead>
+  <tbody>
+    <tr><td><a href="/products/9999" class="expect-404">/products/9999</a></td><td>The product page finds no product 9999 and returns <code>ez_res_error(res, 404)</code>. Its own output and layout are dropped, and the status page renders instead.</td></tr>
+    <tr><td><a href="/products/drill" class="expect-404">/products/drill</a></td><td>The id isn't a number, so the same 404.</td></tr>
+    <tr><td><a href="/no/such/page" class="expect-404">/no/such/page</a></td><td>No route matches: the router's 404, through the same page.</td></tr>
+    <tr><td><a href="/boom" class="expect-500">/boom</a></td><td>A handler in <code>src/main.c</code> writes some text and returns -1. The server throws the text away and sends 500 through the status page.</td></tr>
+  </tbody>
+</table>
+<p>The quote and settings forms show the other kind of error: when what you typed is wrong, the page itself answers with status 422 and shows the form again with your input, rather than sending an error page.</p>
+<p>Error responses still pass through the middleware, so they carry the same security headers as every other page.</p>

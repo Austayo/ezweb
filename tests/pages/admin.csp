@@ -1,0 +1,5 @@
+@* A layout inside another layout. *@
+@layout layout
+<div class="admin">
+@render_body()
+</div>

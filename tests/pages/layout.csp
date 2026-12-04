@@ -1,0 +1,8 @@
+<!doctype html>
+<title>@ez_view_get(view, "title")</title>
+@if (ez_view_has_section(view, "head")) {
+@render_section("head")
+}
+<main>
+@render_body()
+</main>

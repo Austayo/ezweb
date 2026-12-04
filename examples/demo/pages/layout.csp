@@ -1,0 +1,49 @@
+@* The layout every page renders inside. Pages set "title"; they can add a "head" section for
+   extra <head> tags and a "hero" section for a full-width banner. *@
+@include <stdio.h>
+@include <unistd.h>
+@include "web.h"
+@{
+    const char *title = ez_view_get(view, "title");
+    const demo_prefs *prefs = demo_prefs_get(req);
+    char ms[16];
+}
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@(title ? title : "Home") · Bluegum Hardware</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+@render_section("head")
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="site">
+  <div class="bar">
+    <a class="brand" href="/"><img src="/static/logo.svg" alt="" width="32" height="32"><span>Bluegum Hardware</span></a>
+    <nav aria-label="Main">
+      @partial(parts/navlink, "/", "Home")
+      @partial(parts/navlink, "/products", "Products")
+      @partial(parts/navlink, "/quote", "Quote")
+      @partial(parts/navlink, "/settings", "Settings")
+      @partial(parts/navlink, "/about", "About this demo")
+    </nav>
+    @if (prefs->name[0]) {
+    <span class="hello">Hi, @prefs->name</span>
+    }
+  </div>
+</header>
+@render_section("hero")
+<main class="page" id="main">
+@partial(parts/flash)
+@render_body()
+</main>
+<footer class="site">
+@{ snprintf(ms, sizeof ms, "%.2f", demo_elapsed_ms(req)); }
+  <p>A demo of <a href="/about">ezweb</a>, a web framework in C. Bluegum Hardware is made up, and nothing here is for sale.</p>
+  <p class="meta">Worker process @getpid(), request @demo_served() on that worker. This page took @ms ms to build.</p>
+</footer>
+</body>
+</html>

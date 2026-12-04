@@ -1,0 +1,93 @@
+@page "/"
+@layout layout
+<p>ezweb is a web framework written in C for Linux, shaped like ASP.NET Core with Razor Pages: you register routes and middleware in a setup function, and write pages as HTML with code in them. The difference is that the pages are compiled to C when you build, so the whole site becomes one native program, with no runtime or garbage collector and nothing to interpret at request time. This documentation site is an ezweb app.</p>
+
+<h2 id="example">A first look</h2>
+<p>A page, <code>pages/hello.csp</code>:</p>
+<span class="file">pages/hello.csp</span>
+<pre><code>@@page "/hello/:name"
+@@layout layout
+@@{
+    ez_str name = EZ_LIT("stranger");
+    ez_req_param(req, "name", &amp;name);
+    ez_view_set(view, "title", "Hello");
+}
+&lt;p&gt;Hello, @@name!&lt;/p&gt;      <span class="c">&lt;!-- escaped: /hello/&lt;script&gt; is harmless --&gt;</span></code></pre>
+<p>And the program that serves it:</p>
+<span class="file">src/main.c</span>
+<pre><code><span class="k">#include</span> &lt;ez/ez.h&gt;
+
+<span class="k">int</span> app_pages_register(ez_app *app, <span class="k">void</span> *ctx);   <span class="c">/* generated from pages/*.csp */</span>
+
+<span class="k">static int</span> setup(ez_app *app)
+{
+    <span class="k">if</span> (app_pages_register(app, NULL) != 0)
+        <span class="k">return</span> -1;
+    <span class="k">return</span> ez_static(app, "/static", "www");
+}
+
+<span class="k">int</span> main(<span class="k">int</span> argc, <span class="k">char</span> **argv)
+{
+    <span class="k">return</span> ez_main(argc, argv, setup);   <span class="c">/* options, workers, signals */</span>
+}</code></pre>
+<p><a href="/start">Getting started</a> builds this from nothing. For a whole app that uses every feature, see <a href="/start#demo">the demo app</a>, a made-up hardware shop in the repository's <code>examples/demo</code> directory.</p>
+
+<h2 id="aspnet">Coming from ASP.NET Core</h2>
+<table>
+  <thead><tr><th>ASP.NET Core</th><th>ezweb</th></tr></thead>
+  <tbody>
+    <tr><td><code>WebApplication.CreateBuilder(args)</code> … <code>app.Run()</code></td><td><code>ez_main(argc, argv, setup)</code></td></tr>
+    <tr><td>Kestrel options in <code>appsettings.json</code></td><td><a href="/config">Command-line options</a></td></tr>
+    <tr><td><code>app.MapGet("/jobs/{id}", …)</code></td><td><code>ez_route(app, EZ_GET, "/jobs/:id", fn, ctx)</code></td></tr>
+    <tr><td><code>{*rest}</code> catch-all</td><td><code>*rest</code></td></tr>
+    <tr><td><code>app.Use(async (ctx, next) =&gt; { …; await next(); })</code></td><td><code>ez_use(app, fn, ctx)</code> and <code>ez_call_next(next)</code></td></tr>
+    <tr><td><code>app.UseStaticFiles()</code></td><td><code>ez_static(app, "/static", "www")</code></td></tr>
+    <tr><td><code>UseStatusCodePagesWithReExecute</code></td><td><code>ez_status_pages()</code>, or a page marked <code>@@status_page</code></td></tr>
+    <tr><td>Razor page <code>.cshtml</code></td><td><a href="/pages">.csp page</a></td></tr>
+    <tr><td><code>@@page</code>, <code>@@model</code>, <code>OnGet</code>/<code>OnPost</code></td><td><code>@@page "/x" GET POST</code>, and a <code>@@{ }</code> block that checks <code>ez_req_method(req)</code></td></tr>
+    <tr><td><code>_Layout.cshtml</code>, <code>@@RenderBody()</code>, <code>@@RenderSection("x")</code></td><td><code>@@layout layout</code>, <code>@@render_body()</code>, <code>@@render_section("x")</code></td></tr>
+    <tr><td><code>ViewData["Title"]</code></td><td><code>ez_view_set(view, "title", …)</code></td></tr>
+    <tr><td><code>&lt;partial name="_Row" model="j" /&gt;</code></td><td><code>@@partial(row, j)</code></td></tr>
+    <tr><td><code>@@Html.Raw(x)</code></td><td><code>@@raw(x)</code></td></tr>
+    <tr><td><code>Request.Query["q"]</code>, <code>Request.Form["x"]</code>, <code>Request.Cookies["c"]</code></td><td><code>ez_req_query</code>, <code>ez_req_form</code>, <code>ez_req_cookie</code></td></tr>
+    <tr><td><code>HttpContext.Items</code></td><td><code>ez_req_set_item</code> and <code>ez_req_item</code></td></tr>
+    <tr><td><code>Response.Cookies.Append(…)</code></td><td><code>ez_res_cookie(res, name, value, &amp;opts)</code></td></tr>
+    <tr><td><code>Redirect(…)</code>, <code>NotFound()</code>, <code>StatusCode(422)</code></td><td><code>ez_res_redirect(res, 303, …)</code>, <code>ez_res_error(res, 404)</code>, <code>ez_res_error(res, 422)</code></td></tr>
+    <tr><td>Dependency injection</td><td>The <code>ctx</code> pointer given when a route, middleware or the pages are registered</td></tr>
+    <tr><td>Model binding and validation</td><td>None: read each field and check it yourself</td></tr>
+    <tr><td>Tag helpers</td><td>None: write the HTML</td></tr>
+    <tr><td><code>dotnet watch</code> hot reload</td><td>Not yet: rebuild and restart</td></tr>
+    <tr><td>Entity Framework Core</td><td>Named SQL queries compiled to C functions (milestone 3, see <a href="/roadmap">Roadmap</a>)</td></tr>
+    <tr><td>Identity, antiforgery, HTTPS</td><td>Milestone 4 (see <a href="/roadmap">Roadmap</a>)</td></tr>
+    <tr><td>SignalR</td><td>WebSockets, milestone 5</td></tr>
+  </tbody>
+</table>
+
+<h2 id="different">What is different</h2>
+<ul>
+  <li><strong>Handlers are synchronous and must not block.</strong> Each worker process serves many connections from one thread. A handler that waits on a slow disk, a network call or <code>sleep()</code> holds up every other request on that worker. There is no <code>async</code>/<code>await</code>; the database layer in milestone 3 runs queries before the page renders, so pages stay synchronous.</li>
+  <li><strong>Memory belongs to the request.</strong> Everything the framework hands you, and everything you get from <code>ez_req_alloc</code>, is freed in one go when the response has been built. There is nothing to free yourself, and nothing may be kept after the request.</li>
+  <li><strong>Workers share nothing.</strong> Each CPU core runs its own worker process, forked after <code>setup</code>. A global variable changed in one worker is not seen by the others. Shared state belongs in the database.</li>
+  <li><strong>Mistakes show up at build time.</strong> A misspelt variable in a page is a C compiler error that points at the line in the <code>.csp</code> file, not a failure on the first request.</li>
+  <li><strong>Output is escaped unless you say otherwise.</strong> Every <code>@@value</code> in a page is HTML-escaped. Only <code>@@raw</code> writes unescaped text.</li>
+</ul>
+
+<h2 id="not-yet">Not in ezweb yet</h2>
+<p>HTTPS, sessions, sign-in, database access, WebSockets and WebAssembly extensions are planned for later milestones; see <a href="/roadmap">Roadmap</a>. Until HTTPS and sessions exist, run ezweb only on a trusted network.</p>
+
+<h2 id="contents">In this section</h2>
+<ul class="cards">
+  <li><a href="/start"><strong>Getting started</strong><span>Build ezweb and write a first app.</span></a></li>
+  <li><a href="/lifecycle"><strong>Processes and requests</strong><span>Workers, signals, and the steps of a request.</span></a></li>
+  <li><a href="/routing"><strong>Routing</strong><span>Patterns, parameters and methods.</span></a></li>
+  <li><a href="/requests"><strong>Requests</strong><span>Query strings, forms, cookies, headers.</span></a></li>
+  <li><a href="/responses"><strong>Responses</strong><span>Writing, escaping, redirects, errors, cookies.</span></a></li>
+  <li><a href="/pages"><strong>Pages (.csp)</strong><span>The full page syntax.</span></a></li>
+  <li><a href="/layouts"><strong>Layouts and partials</strong><span>Sharing structure between pages.</span></a></li>
+  <li><a href="/middleware"><strong>Middleware</strong><span>Code that runs around every request.</span></a></li>
+  <li><a href="/static"><strong>Static files</strong><span>CSS, images and downloads.</span></a></li>
+  <li><a href="/config"><strong>Configuration</strong><span>Options, limits and default headers.</span></a></li>
+  <li><a href="/deploy"><strong>Deployment</strong><span>systemd, restarts, building for Arm.</span></a></li>
+  <li><a href="/testing"><strong>Testing</strong><span>Tests, sanitizers and fuzzing.</span></a></li>
+  <li><a href="/api"><strong>API reference</strong><span>Everything in ez/ez.h.</span></a></li>
+</ul>

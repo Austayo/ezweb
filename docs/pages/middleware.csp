@@ -1,0 +1,93 @@
+@page "/middleware"
+@layout layout
+<p>Middleware is code that runs around every request: before the handler, after it, or instead of it. It is the place for anything that applies to the whole site, such as security headers, sign-in checks, timing and maintenance mode.</p>
+
+<h2 id="shape">The shape of a middleware</h2>
+<pre><code><span class="k">static int</span> my_middleware(ez_req *req, ez_res *res, ez_next *next, <span class="k">void</span> *ctx)
+{
+    <span class="c">/* before: runs on the way in */</span>
+    <span class="k">int</span> rc = ez_call_next(next);     <span class="c">/* the rest of the pipeline, then the handler */</span>
+    <span class="c">/* after: runs on the way out; ez_res_get_status(res) is the handler's status */</span>
+    <span class="k">return</span> rc;
+}
+
+<span class="c">/* in setup */</span>
+<span class="k">if</span> (ez_use(app, my_middleware, NULL) != 0)
+    <span class="k">return</span> -1;</code></pre>
+<ul>
+  <li>Middleware runs in the order it was added: <strong>the first added is the outermost</strong>, so it is first on the way in and last on the way out. That is the same as <code>app.Use</code> in ASP.NET Core.</li>
+  <li>Call <code>ez_call_next(next)</code> at most once. Return what it returned, <code>0</code>, or <code>-1</code> for an internal error (which becomes 500).</li>
+  <li><strong>Not calling it ends the request there.</strong> Whatever the middleware put in the response is sent, and nothing further in, including the handler, runs.</li>
+  <li><code>ctx</code> is the pointer given to <code>ez_use</code>. There can be up to 16 middleware functions.</li>
+</ul>
+
+<h2 id="when">Which requests it sees</h2>
+<p>Middleware runs for every request that reaches routing: pages, handlers, static files, and the 404 and 405 answers when nothing matches. It doesn't run for requests the server refuses while reading them (malformed requests, oversized headers or bodies, timeouts), because those never reach the app.</p>
+<p>A 404 or 405 is produced where the handler would have run, so to middleware it looks like a handler's response: after <code>ez_call_next</code> returns, <code>ez_res_get_status(res)</code> is 404.</p>
+
+<h2 id="headers">Headers and errors</h2>
+<p>Headers that a middleware sets <em>before</em> calling <code>ez_call_next</code> are kept even if something further in sends an error with <code>ez_res_error()</code> or fails with -1. Headers the handler set are dropped in that case, because they described a response that is no longer being sent. This is what makes middleware the right place for security headers: they appear on error pages too.</p>
+<p>After <code>ez_call_next</code> returns, middleware can add headers and append to the body, but can't take back what the handler wrote.</p>
+
+<h2 id="items">Passing data to pages</h2>
+<pre><code><span class="k">static int</span> load_user(ez_req *req, ez_res *res, ez_next *next, <span class="k">void</span> *ctx)
+{
+    user_info *u = ez_req_alloc(req, <span class="k">sizeof</span> *u);
+    <span class="k">if</span> (!u)
+        <span class="k">return</span> -1;
+    <span class="k">if</span> (find_user_from_cookie(req, u) &amp;&amp; ez_req_set_item(req, "user", u) != 0)
+        <span class="k">return</span> -1;
+    <span class="k">return</span> ez_call_next(next);
+}</code></pre>
+<p>Pages, partials and layouts then read it with <code>ez_req_item(req, "user")</code>, which is <code>NULL</code> when nobody is signed in. Values stored as items must last for the whole request, so allocate them with <code>ez_req_alloc()</code> or point at static data. See <a href="/requests#items">Items</a>.</p>
+
+<h2 id="examples">Examples</h2>
+<h3 id="csp">Security headers</h3>
+<p>This documentation site's own middleware. The site has no scripts and no inline styles, so its policy can be strict:</p>
+<pre><code><span class="k">static int</span> security_headers(ez_req *req, ez_res *res, ez_next *next, <span class="k">void</span> *ctx)
+{
+    <span class="k">if</span> (ez_res_header(res, "Content-Security-Policy",
+                      "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'none'; "
+                      "form-action 'self'; frame-ancestors 'none'; base-uri 'none'") != 0)
+        <span class="k">return</span> -1;
+    <span class="k">return</span> ez_call_next(next);
+}</code></pre>
+
+<h3 id="signin">Requiring sign-in</h3>
+<pre><code><span class="k">static int</span> require_user(ez_req *req, ez_res *res, ez_next *next, <span class="k">void</span> *ctx)
+{
+    ez_str path = ez_req_path(req);
+    <span class="k">bool</span> open = ez_str_eq(path, "/login") || (path.len &gt;= 8 &amp;&amp; memcmp(path.ptr, "/static/", 8) == 0);
+    <span class="k">if</span> (!open &amp;&amp; !ez_req_item(req, "user"))
+        <span class="k">return</span> ez_res_redirect(res, 303, "/login");   <span class="c">/* the handler never runs */</span>
+    <span class="k">return</span> ez_call_next(next);
+}</code></pre>
+<p>Add it after the middleware that loads the user. Real sessions arrive in milestone 4; until then, a check like this is only as strong as the cookie it reads.</p>
+
+<h3 id="timing">Timing</h3>
+<pre><code><span class="k">static int</span> timing(ez_req *req, ez_res *res, ez_next *next, <span class="k">void</span> *ctx)
+{
+    <span class="k">struct</span> timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &amp;a);
+    <span class="k">int</span> rc = ez_call_next(next);
+    clock_gettime(CLOCK_MONOTONIC, &amp;b);
+    <span class="k">char</span> v[48];
+    snprintf(v, <span class="k">sizeof</span> v, "app;dur=%.2f",
+             (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);
+    ez_res_header(res, "Server-Timing", v);           <span class="c">/* the value is copied */</span>
+    <span class="k">return</span> rc;
+}</code></pre>
+<p>Browsers show <code>Server-Timing</code> in their developer tools, next to the request.</p>
+
+<h3 id="maintenance">Maintenance mode</h3>
+<pre><code><span class="k">static int</span> maintenance(ez_req *req, ez_res *res, ez_next *next, <span class="k">void</span> *ctx)
+{
+    <span class="k">const bool</span> *on = ctx;                              <span class="c">/* set in setup */</span>
+    <span class="k">if</span> (*on) {
+        ez_res_error(res, 503);
+        <span class="k">return</span> ez_res_header(res, "Retry-After", "600");   <span class="c">/* after: the error resets headers */</span>
+    }
+    <span class="k">return</span> ez_call_next(next);
+}</code></pre>
+<p>The header is added after <code>ez_res_error()</code>, because the error throws away headers set since this middleware was called. Headers added after the error are kept, and the status page still runs.</p>
+<p>Because each worker has its own copy of memory, a flag like this is fixed when the server starts. A switch that can be flipped while running would read a file or the database.</p>

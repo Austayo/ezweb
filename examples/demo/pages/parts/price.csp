@@ -1,0 +1,9 @@
+@* A price, with or without GST as the visitor chose on the settings page. *@
+@params(long long ex_cents)
+@include "store.h"
+@include "web.h"
+@{
+    char buf[32];
+    bool inc = demo_prefs_get(req)->gst_inclusive;
+}
+<span class="price">@store_money(buf, inc ? ex_cents + store_gst(ex_cents) : ex_cents) <small>@(inc ? "inc GST" : "ex GST")</small></span>

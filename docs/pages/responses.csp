@@ -1,0 +1,92 @@
+@page "/responses"
+@layout layout
+<p>A handler builds its response in <code>ez_res *res</code> and returns. Nothing is sent until it returns, so the status and headers can be set in any order, even after writing some of the body. Pages use the same functions; inside a page, <code>res</code> is in scope.</p>
+
+<h2 id="return">What a handler returns</h2>
+<table>
+  <thead><tr><th>Return</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>0</code> (or any value ≥ 0)</td><td>The response is ready; send it.</td></tr>
+    <tr><td><code>-1</code> (any negative value)</td><td>Something went wrong inside. The server throws away what was written and sends 500 through the status page. Return -1 when a call you depend on fails, such as <code>ez_req_alloc</code>.</td></tr>
+  </tbody>
+</table>
+<p>The writing functions return 0 or -1, so a handler can end with <code>return ez_res_puts(res, "...");</code>.</p>
+
+<h2 id="status">Status and headers</h2>
+<pre><code>ez_res_status(res, 201);
+ez_res_header(res, "Content-Type", "application/json");
+ez_res_header(res, "Cache-Control", "no-store");</code></pre>
+<ul>
+  <li>The status defaults to 200 and <code>Content-Type</code> to <code>text/plain; charset=utf-8</code>. Pages set <code>text/html; charset=utf-8</code> unless you set something else first.</li>
+  <li><code>Content-Type</code> and <code>Location</code> replace an earlier value. Other headers are added each time, so <code>Set-Cookie</code> can appear more than once.</li>
+  <li><code>ez_res_header</code> refuses, returning -1: names that aren't valid header names; values with control characters (which is what stops header injection); and the headers the server manages itself, <code>Content-Length</code>, <code>Transfer-Encoding</code>, <code>Connection</code>, <code>Keep-Alive</code>, <code>Date</code> and <code>Upgrade</code>.</li>
+  <li>A response can carry up to 32 headers of its own.</li>
+</ul>
+<p>Every response also gets <code>Date</code>, <code>Content-Length</code>, and three protective headers: <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code> and <code>Referrer-Policy: same-origin</code>. Add a <code>Content-Security-Policy</code> yourself, in <a href="/middleware#examples">middleware</a>, because only the app knows what its pages load.</p>
+
+<h2 id="body">Writing the body</h2>
+<table>
+  <thead><tr><th>Function</th><th>Writes</th></tr></thead>
+  <tbody>
+    <tr><td><code>ez_res_html(res, s, len)</code></td><td>Text, HTML-escaped. Use it for anything that came from a user.</td></tr>
+    <tr><td><code>ez_res_out(res, x)</code></td><td>Any string, <code>ez_str</code>, character, integer, <code>bool</code> or floating-point value, picked by its type. Strings and characters are escaped.</td></tr>
+    <tr><td><code>ez_res_raw(res, x)</code></td><td>The same, without escaping.</td></tr>
+    <tr><td><code>ez_res_puts(res, s)</code></td><td>A C string as it is.</td></tr>
+    <tr><td><code>ez_res_write(res, data, len)</code></td><td>Bytes as they are.</td></tr>
+    <tr><td><code>ez_res_printf(res, fmt, ...)</code></td><td>Formatted text as it is. The compiler checks the format against the arguments.</td></tr>
+  </tbody>
+</table>
+<p>Escaping turns <code>&amp;</code> <code>&lt;</code> <code>&gt;</code> <code>"</code> <code>'</code> into <code>&amp;amp;</code> <code>&amp;lt;</code> <code>&amp;gt;</code> <code>&amp;quot;</code> <code>&amp;#39;</code>, which is safe in element content and in quoted attribute values. It is not enough inside a <code>&lt;script&gt;</code> block, a <code>style</code> attribute, or an unquoted attribute, and doesn't make a URL safe for <code>href</code> (a <code>javascript:</code> URL survives escaping). Keep user data out of those places.</p>
+<p><code>ez_res_out</code> and <code>ez_res_raw</code> are C11 <code>_Generic</code> macros. They write integers in decimal, <code>bool</code> as <code>true</code> or <code>false</code>, and floating point with <code>%g</code>; a <code>NULL</code> string writes nothing. Each type also has its own function (<code>ez_res_out_ll</code>, <code>ez_res_out_str</code> and so on; see the <a href="/api#typed">API reference</a>), which is what C++ code has to use.</p>
+<p>The body is limited to 16 MiB. A write that would pass the limit returns -1, and the server sends 500 and logs it. Large files belong in a <a href="/static">static directory</a>, which streams them from disk.</p>
+
+<h2 id="json">JSON</h2>
+<p>There's no JSON writer built in. For small responses, writing it directly is fine as long as every string is escaped for JSON, which is not the same as HTML escaping:</p>
+<pre><code>ez_res_header(res, "Content-Type", "application/json");
+ez_res_header(res, "Cache-Control", "no-store");
+<span class="k">return</span> ez_res_printf(res, "{\"status\":\"ok\",\"workers\":%u}\n", n);</code></pre>
+
+<h2 id="redirects">Redirects</h2>
+<pre><code><span class="k">return</span> ez_res_redirect(res, 303, "/jobs");</code></pre>
+<p>Sets the status and <code>Location</code>, and empties the body. The status must be 301, 302, 303, 307 or 308. Use <strong>303</strong> after a form post (post, redirect, get), so that refreshing the next page doesn't post again. Headers already set, such as cookies, are kept. In a page, the layout is skipped.</p>
+<div class="callout warn"><strong>Open redirects</strong><p>Never redirect to a location taken straight from the request, such as <code>?return=</code>. An attacker can send someone a link to your site that bounces them to theirs. Accept only paths on your own site: they start with one <code>/</code>, not <code>//</code> or <code>/\</code>, and contain no control characters. This documentation site's theme switcher checks exactly that before redirecting back.</p></div>
+
+<h2 id="errors">Errors and status pages</h2>
+<pre><code><span class="k">if</span> (!job)
+    <span class="k">return</span> ez_res_error(res, 404);</code></pre>
+<p><code>ez_res_error(res, status)</code> throws away the response so far and sends an error for <code>status</code>, which must be from 400 to 599 (anything else becomes 500). It returns 0. Headers that middleware set <em>before</em> calling the next step are kept, so security headers survive; headers the handler set are dropped. In a page, the layout is skipped.</p>
+<p>Without a status page, the body is plain text such as <code>404 Not Found</code>. With one, the status page writes the body. These all go through it:</p>
+<ul>
+  <li>404 and 405 from routing;</li>
+  <li>500 when a handler returns -1 or a response is too large;</li>
+  <li>anything sent with <code>ez_res_error()</code>.</li>
+</ul>
+<p>A handler that sets an error status with <code>ez_res_status()</code> and writes its own body sends exactly that, without the status page. Requests the server refuses before routing (400, 413, 431) get the plain text, because no app code runs for them.</p>
+<p>To make a status page, write a page marked <code>@@status_page</code> (see <a href="/layouts#status">Layouts</a>), or register a handler:</p>
+<pre><code><span class="k">static int</span> errors(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    <span class="k">int</span> status = ez_res_get_status(res);       <span class="c">/* already set, as are the headers */</span>
+    ez_res_header(res, "Content-Type", "text/html; charset=utf-8");
+    <span class="k">return</span> ez_res_printf(res, "&lt;h1&gt;Error %d&lt;/h1&gt;", status);
+}
+<span class="c">/* in setup: */</span>
+ez_status_pages(app, errors, NULL);</code></pre>
+<p>If the status page itself fails, changes the status, or tries to send a file, the server logs a warning and sends the plain-text page instead. There is only one status page per app; it can look at the status and the path to vary what it says.</p>
+
+<h2 id="cookies">Cookies</h2>
+<pre><code>ez_cookie_opts opts = { .max_age = 365L * 24 * 3600 };  <span class="c">/* one year */</span>
+<span class="k">if</span> (ez_res_cookie(res, "theme", "dark", &amp;opts) != 0)
+    <span class="k">return</span> -1;
+<span class="c">/* Set-Cookie: theme=dark; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax */</span></code></pre>
+<table>
+  <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>path</code></td><td><code>"/"</code></td><td>Which paths the browser sends it to.</td></tr>
+    <tr><td><code>domain</code></td><td>none</td><td>Without one, only this exact host gets the cookie, which is the safer choice.</td></tr>
+    <tr><td><code>max_age</code></td><td><code>0</code></td><td>Seconds to keep it. 0 means until the browser closes; -1 deletes it.</td></tr>
+    <tr><td><code>secure</code></td><td>false</td><td>Only sent over HTTPS. Turn it on once HTTPS is available (milestone 4).</td></tr>
+    <tr><td><code>allow_script</code></td><td>false</td><td>Off means <code>HttpOnly</code>: page scripts can't read it, so injected scripts can't steal it.</td></tr>
+    <tr><td><code>same_site</code></td><td><code>"Lax"</code></td><td><code>"Lax"</code>, <code>"Strict"</code> or <code>"None"</code>. <code>"None"</code> needs <code>secure</code>.</td></tr>
+  </tbody>
+</table>
+<p>Pass <code>NULL</code> for all the defaults. <code>ez_res_cookie</code> refuses, returning -1, a name that isn't a valid token, a value containing a space, quote, comma, semicolon, backslash or control character, and <code>SameSite=None</code> without <code>secure</code>. To store arbitrary text in a cookie, encode it first (for example as hex). To delete a cookie, set it with <code>max_age = -1</code> and the same <code>path</code> and <code>domain</code> it was set with.</p>

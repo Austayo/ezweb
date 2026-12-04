@@ -1,0 +1,4 @@
+@page "/admin"
+@layout admin
+@{ ez_view_set(view, "title", "Admin"); }
+<p>dashboard</p>

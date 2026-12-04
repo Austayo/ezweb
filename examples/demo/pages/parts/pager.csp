@@ -1,0 +1,20 @@
+@* Page links for the product list, keeping the search, category and sort. *@
+@params(ez_str q, ez_str category, ez_str sort, long page, long pages)
+@include "web.h"
+@if (pages > 1) {
+<nav class="pager" aria-label="Result pages">
+@if (page > 1) {
+  <a href="@demo_products_link(req, q, category, sort, page - 1)" rel="prev">← Previous</a>
+}
+@for (long n = 1; n <= pages; n++) {
+@if (n == page) {
+  <span aria-current="page">@n</span>
+} else {
+  <a href="@demo_products_link(req, q, category, sort, n)">@n</a>
+}
+}
+@if (page < pages) {
+  <a href="@demo_products_link(req, q, category, sort, page + 1)" rel="next">Next →</a>
+}
+</nav>
+}

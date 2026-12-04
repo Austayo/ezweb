@@ -1,0 +1,29 @@
+@page "/list" GET POST
+@include <string.h>
+@code {
+static const char *const fruit[] = { "apple", "<pear>", "fig" };
+}
+@* a comment on a line of its own leaves nothing behind *@
+<ul>
+@for (size_t i = 0; i < 3; i++) {
+    @if (i == 1) {
+    <li class="odd">@partial(item, fruit[i], (int)i)</li>
+    } else if (i == 2) {
+    <li>last: @fruit[i]</li>
+    } else {
+    <li>@(fruit[i])</li>
+    }
+}
+</ul>
+@{
+    bool yes = true;
+    char ch = 'x';
+    ez_str s = EZ_LIT("a&b");
+    unsigned long big = 4000000000UL;
+    const char *none = NULL;
+}
+<p>@raw("<i>raw</i>") @(3.5) @(-7) @yes @ch @s @big [@none] mail: me@example.com @@home</p>
+<p>@(ez_req_method(req) == EZ_POST ? "posted" : "got") @* inline *@done</p>
+<b id="n_@(1 + 1)">x@y.z</b>
+<style>p { color: red; }</style>
+@partial(parts/badge)

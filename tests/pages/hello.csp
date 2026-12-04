@@ -1,0 +1,15 @@
+@page "/hello/:name"
+@layout layout
+@{
+    ez_str name = EZ_LIT("nobody");
+    ez_req_param(req, "name", &name);
+    ez_view_set(view, "title", "Greeting");
+    const char *user = ez_req_item(req, "user");
+}
+<p>Hello, @name!</p>
+@if (user) {
+<p>Signed in as @user.</p>
+}
+@section head {
+<meta name="x" content="@name">
+}

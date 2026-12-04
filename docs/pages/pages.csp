@@ -1,0 +1,154 @@
+@page "/pages"
+@layout layout
+<p>A <code>.csp</code> file is HTML with C mixed in, marked with <code>@@</code>, in the style of Razor. At build time, <code>ez_cspc</code> turns each file into a C function that writes the HTML and runs the C. Files with <code>@@page</code> also become routes. Nothing is parsed or interpreted while the server runs.</p>
+
+<h2 id="example">An example</h2>
+<span class="file">pages/jobs/list.csp</span>
+<pre><code>@@page "/jobs" GET
+@@layout layout
+@@include "jobs.h"
+@@{
+    ez_view_set(view, "title", "Open jobs");
+    size_t n = 0;
+    <span class="k">const</span> job *jobs = jobs_open(&amp;n);
+}
+&lt;h1&gt;Open jobs (@@n)&lt;/h1&gt;
+@@if (n == 0) {
+    &lt;p&gt;Nothing open. Enjoy the quiet.&lt;/p&gt;
+} else {
+    &lt;table&gt;
+    @@for (size_t i = 0; i &lt; n; i++) {
+        &lt;tr&gt;&lt;td&gt;&lt;a href="/jobs/@@jobs[i].id"&gt;@@jobs[i].ticket&lt;/a&gt;&lt;/td&gt;
+            &lt;td&gt;@@jobs[i].customer&lt;/td&gt;&lt;td&gt;@@partial(due_badge, jobs[i].due_at)&lt;/td&gt;&lt;/tr&gt;
+    }
+    &lt;/table&gt;
+}</code></pre>
+
+<h2 id="scope">What a page can use</h2>
+<p>Inside any page, layout or partial, three variables are in scope:</p>
+<table>
+  <thead><tr><th>Name</th><th>Type</th><th>What it is</th></tr></thead>
+  <tbody>
+    <tr><td><code>req</code></td><td><code>ez_req *</code></td><td>The request: <a href="/requests">Requests</a></td></tr>
+    <tr><td><code>res</code></td><td><code>ez_res *</code></td><td>The response: <a href="/responses">Responses</a></td></tr>
+    <tr><td><code>view</code></td><td><code>ez_view *</code></td><td>What the page passes to its layout: the title and other values, and sections. <code>view-&gt;ctx</code> is the pointer given to the register function.</td></tr>
+  </tbody>
+</table>
+<p>A partial also has the parameters it declares with <code>@@params</code>. Anything declared in a <code>@@{ }</code> block at the top level of a file stays in scope for the rest of that file.</p>
+
+<h2 id="directives">Directives</h2>
+<p>Directives go at the top level of a file, not inside a block. Each one sits on its own line.</p>
+<table>
+  <thead><tr><th>Directive</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>@@page "/jobs/:id"</code></td><td>Makes this file a page at that route. Patterns are the same as for <a href="/routing#patterns"><code>ez_route</code></a>. Answers GET (and so HEAD) unless methods are listed.</td></tr>
+    <tr><td><code>@@page "/jobs/:id" GET POST</code></td><td>The same, for the listed methods: any of <code>GET</code>, <code>POST</code>, <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>.</td></tr>
+    <tr><td><code>@@layout layout</code></td><td>Renders this page inside another file. The name is the other file's path without <code>.csp</code>, such as <code>layout</code> or <code>shared/admin</code>. See <a href="/layouts">Layouts</a>.</td></tr>
+    <tr><td><code>@@include &lt;math.h&gt;</code><br><code>@@include "jobs.h"</code></td><td>A C <code>#include</code>.</td></tr>
+    <tr><td><code>@@code { ... }</code></td><td>C at file scope: helper functions, constant tables, types.</td></tr>
+    <tr><td><code>@@params(const char *label, <span class="k">int</span> n)</code></td><td>Parameters for a partial. Pages and status pages can't have them.</td></tr>
+    <tr><td><code>@@status_page</code></td><td>Uses this file for error responses. See <a href="/layouts#status">Status pages</a>.</td></tr>
+  </tbody>
+</table>
+<p>A file can have at most one each of <code>@@page</code>, <code>@@layout</code> and <code>@@params</code>.</p>
+
+<h2 id="code">Code blocks</h2>
+<pre><code>@@{
+    ez_str id;
+    ez_req_param(req, "id", &amp;id);
+    <span class="k">const</span> job *j = job_find(id);
+    <span class="k">if</span> (!j)
+        <span class="k">return</span> ez_res_error(res, 404);
+    ez_view_set(view, "title", j-&gt;ticket);
+}</code></pre>
+<p>A <code>@@{ }</code> block is ordinary C statements, run where they appear. It can <code>return</code>:</p>
+<ul>
+  <li><code>return ez_res_error(res, 404);</code> sends an error page instead (the layout is skipped);</li>
+  <li><code>return ez_res_redirect(res, 303, "/jobs");</code> redirects (the layout is skipped);</li>
+  <li><code>return -1;</code> reports an internal error, which becomes 500;</li>
+  <li><code>return 0;</code> stops the page there and keeps what it wrote; the layout still renders around it.</li>
+</ul>
+
+<h2 id="values">Writing values</h2>
+<table>
+  <thead><tr><th>Syntax</th><th>Writes</th></tr></thead>
+  <tbody>
+    <tr><td><code>@@name</code></td><td>A variable, HTML-escaped</td></tr>
+    <tr><td><code>@@job.ticket</code>, <code>@@j-&gt;customer</code>, <code>@@rows[i].name</code>, <code>@@fmt_money(total)</code></td><td>A name followed by any chain of <code>.member</code>, <code>-&gt;member</code>, <code>[index]</code> and <code>(arguments)</code>, escaped</td></tr>
+    <tr><td><code>@@(a + b)</code>, <code>@@(done ? "yes" : "no")</code></td><td>Any C expression, escaped</td></tr>
+    <tr><td><code>@@raw(html)</code></td><td>Any expression, <strong>not</strong> escaped</td></tr>
+  </tbody>
+</table>
+<p>The value can be a C string (<code>char *</code>, <code>const char *</code>, or a <code>char</code> array), an <code>ez_str</code>, a <code>char</code>, any integer type, <code>bool</code>, <code>float</code> or <code>double</code>. Strings and characters are escaped; numbers are written in decimal (floating point with <code>%g</code>); <code>bool</code> is written as <code>true</code> or <code>false</code>; a <code>NULL</code> string writes nothing. Any other type, such as a pointer to a struct, is a compile error, which catches mistakes like <code>@@job</code> instead of <code>@@job.ticket</code>.</p>
+<p>An implicit value ends at the first character that doesn't continue it, so <code>Signed in as @@user.</code> writes the user followed by a full stop. If the text after a value starts with <code>.</code> and a letter, <code>-&gt;</code>, <code>[</code> or <code>(</code>, it is read as part of the value; wrap the value in <code>@@( )</code> to stop it there: <code>@@(file).txt</code>.</p>
+<div class="callout warn"><strong>@@raw is for HTML you built</strong><p>Only pass <code>@@raw</code> text your own code produced, such as a fixed attribute string. Text from a user, a database or another system goes through <code>@@value</code>, which escapes it. Escaping is safe in element content and in quoted attribute values, but not inside <code>&lt;script&gt;</code>, <code>style</code> attributes or unquoted attributes, and it doesn't stop a <code>javascript:</code> URL in an <code>href</code>.</p></div>
+
+<h2 id="control">Conditions and loops</h2>
+<pre><code>@@if (j-&gt;overdue) {
+    &lt;span class="late"&gt;Overdue&lt;/span&gt;
+} else if (j-&gt;due_today) {
+    &lt;span&gt;Due today&lt;/span&gt;
+} else {
+    &lt;span&gt;Due @@j-&gt;due_label&lt;/span&gt;
+}
+
+@@for (size_t i = 0; i &lt; n; i++) {
+    &lt;li&gt;@@items[i]&lt;/li&gt;
+}
+
+@@while (cursor_next(&amp;c)) {
+    &lt;li&gt;@@c.name&lt;/li&gt;
+}</code></pre>
+<ul>
+  <li>Inside the braces is markup again, so it can hold more <code>@@</code> constructs, nested as deep as you like.</li>
+  <li><code>else</code> and <code>else if</code> go straight after the closing <code>}</code> of the block before, on the same line.</li>
+  <li><code>switch</code>, <code>do</code> and <code>foreach</code> aren't supported in markup; use <code>@@if</code>, or C inside <code>@@{ }</code>.</li>
+  <li>Braces that appear in the markup inside a block, such as CSS rules, are counted so the block ends at the right place. They must balance; write a lone brace as <code>@@("{")</code>.</li>
+</ul>
+
+<h2 id="partials">Partials</h2>
+<span class="file">pages/due_badge.csp</span>
+<pre><code>@@params(<span class="k">long long</span> due_at)
+@@{ <span class="k">const char</span> *cls = due_at &lt; now_utc() ? "late" : "ok"; }
+&lt;span class="badge @@cls"&gt;@@format_date(due_at)&lt;/span&gt;</code></pre>
+<p>Use it with <code>@@partial(due_badge, jobs[i].due_at)</code>. The first argument is the file's name (its path without <code>.csp</code>, such as <code>parts/badge</code>), and the rest are passed to its <code>@@params</code> as C arguments, so the compiler checks their types. A partial can use <code>req</code>, <code>res</code> and <code>view</code> too. More on <a href="/layouts#partials">Layouts, sections and partials</a>.</p>
+
+<h2 id="sections">Sections and layouts</h2>
+<p><code>@@section name { ... }</code> captures markup for the layout to place with <code>@@render_section("name")</code>, and a layout marks where the page goes with <code>@@render_body()</code>. Both are explained on <a href="/layouts">Layouts, sections and partials</a>.</p>
+
+<h2 id="text">Comments and literal @@</h2>
+<table>
+  <thead><tr><th>Syntax</th><th>Result</th></tr></thead>
+  <tbody>
+    <tr><td><code>@@* anything *@@</code></td><td>Removed from the output, unlike an HTML comment, which is sent to the browser. Can span lines.</td></tr>
+    <tr><td><code>@@@@</code></td><td>A literal <code>@@</code></td></tr>
+    <tr><td><code>sales@example.com</code></td><td>Written as it is: an <code>@@</code> right after a letter, digit or underscore isn't special, so email addresses need no escaping.</td></tr>
+    <tr><td><code>name="qty_&#64;(item.id)"</code></td><td>The exception: <code>@@(</code> is always an expression, even straight after a word, so a value can be joined onto text. <code>name="qty_&#64;item.id"</code> would be written as it is.</td></tr>
+  </tbody>
+</table>
+<p>Any other <code>@@</code> followed by something that isn't a name, <code>(</code>, <code>{</code>, <code>*</code> or <code>@@</code> is a build error, so a stray <code>@@</code> can't silently swallow text.</p>
+
+<h2 id="whitespace">Whitespace</h2>
+<p>A line that holds only code (a directive, a <code>@@{ }</code> block, <code>@@if (...) {</code>, a closing <code>}</code> or a comment) produces no output at all, not even its line break, and the indentation in front of it is dropped. Text lines are written exactly as they are, indentation included. That keeps the HTML free of the blank lines templates usually leave behind, while leaving <code>&lt;pre&gt;</code> content untouched.</p>
+
+<h2 id="compiler">The compiler: ez_cspc</h2>
+<pre><code>ez_cspc -o OUT.c [--base DIR] [--register NAME] FILE.csp...</code></pre>
+<ul>
+  <li>All the files given in one run go into one C file.</li>
+  <li><strong>Names.</strong> With <code>--base</code>, a file is named by its path below that directory without <code>.csp</code>: <code>pages/shared/nav.csp</code> with <code>--base pages</code> is <code>shared/nav</code>. Without it, by its file name. <code>@@layout</code> and <code>@@partial</code> use these names.</li>
+  <li><strong>Generated functions.</strong> Each file becomes <code>static int csp_render_NAME(ez_req *req, ez_res *res, ez_view *view, <em>params</em>)</code>, where characters that can't appear in a C name become <code>_</code> (<code>shared/nav</code> becomes <code>csp_render_shared_nav</code>). Two files that would get the same name are reported as an error.</li>
+  <li><strong>The register function,</strong> <code>int NAME(ez_app *app, void *ctx)</code> (default <code>ez_pages_register</code>), adds a route for each page and registers the status page. Call it from <code>setup</code>. Its <code>ctx</code> reaches every page as <code>view-&gt;ctx</code>.</li>
+  <li><strong>Errors</strong> are reported as <code>file:line:column: error: message</code>, and the build stops. The generated C carries <code>#line</code> directives, so the C compiler's errors point at the <code>.csp</code> line too.</li>
+  <li>The output is written to a temporary file and renamed into place, so a failed run never leaves a half-written file for the build to pick up.</li>
+</ul>
+<p>In CMake, <code>ez_add_pages()</code> does all of this; see <a href="/start#first-app">Getting started</a>.</p>
+<div class="callout"><strong>One C file for all pages</strong><p>Because every page ends up in the same C file, names declared in <code>@@code</code> blocks share one file scope. Make helpers <code>static</code> and give them names unlikely to clash, for example prefixed with the page's name. The same goes for <code>@@include</code>: every include is visible to every page.</p></div>
+
+<h2 id="how">What happens on a request</h2>
+<ol class="flow">
+  <li><b>Route</b><span>The page's generated handler is called like any other handler.</span></li>
+  <li><b>Body</b><span><code>Content-Type</code> is set to HTML (unless already set), then the page's code runs and writes its HTML.</span></li>
+  <li><b>Stop early?</b><span>If the page redirected, sent an error or failed, that response is sent as it is.</span></li>
+  <li><b>Layout</b><span>Otherwise the page's output is set aside, and the layout runs, writing it where it calls <code>@@render_body()</code>.</span></li>
+</ol>
+<p>Because the page runs before its layout, it can set values the layout reads, such as the title.</p>

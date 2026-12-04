@@ -1,0 +1,82 @@
+@page "/settings" GET POST
+@layout layout
+@include <string.h>
+@include "web.h"
+@{
+    ez_view_set(view, "title", "Settings");
+    const demo_prefs *prefs = demo_prefs_get(req);
+    const char *problem = NULL;
+    bool gst_checked = prefs->gst_inclusive;
+    ez_str typed = EZ_LIT("");
+
+    /* Post, redirect, get: a successful post answers with 303 to this page, so refreshing it
+     * doesn't post again, and leaves a one-time message for the next page to show. */
+    if (ez_req_method(req) == EZ_POST) {
+        ez_str action = EZ_LIT("");
+        ez_req_form(req, "action", &action);
+        ez_cookie_opts keep = { .max_age = 365L * 24 * 3600 }, gone = { .max_age = -1 };
+
+        if (ez_str_eq(action, "clear")) {
+            if (ez_res_cookie(res, "name", "", &gone) != 0 || ez_res_cookie(res, "gst", "", &gone) != 0 ||
+                demo_set_flash(res, DEMO_FLASH_CLEARED) != 0)
+                return -1;
+            return ez_res_redirect(res, 303, "/settings");
+        }
+
+        ez_str gst = EZ_LIT("");
+        ez_req_form(req, "name", &typed);
+        ez_req_form(req, "gst", &gst);
+        gst_checked = ez_str_eq(gst, "inc");
+        /* Trim spaces, then check the name. */
+        while (typed.len && typed.ptr[0] == ' ') {
+            typed.ptr++;
+            typed.len--;
+        }
+        while (typed.len && typed.ptr[typed.len - 1] == ' ')
+            typed.len--;
+        char *name = ez_req_alloc(req, typed.len + 1);
+        if (!name)
+            return -1;
+        memcpy(name, typed.ptr, typed.len);
+        name[typed.len] = '\0';
+
+        if (typed.len && (memchr(typed.ptr, '\0', typed.len) || !demo_valid_name(name))) {
+            problem = "Names can be up to 40 characters, without control characters.";
+            ez_res_status(res, 422);
+        } else {
+            /* Cookie values can't hold spaces, commas or quotes, so the name is percent-encoded. */
+            const char *stored = demo_url_encode(req, typed);
+            if (!stored)
+                return -1;
+            if (ez_res_cookie(res, "name", stored, typed.len ? &keep : &gone) != 0 ||
+                ez_res_cookie(res, "gst", "inc", gst_checked ? &keep : &gone) != 0 ||
+                demo_set_flash(res, DEMO_FLASH_SAVED) != 0)
+                return -1;
+            return ez_res_redirect(res, 303, "/settings");
+        }
+    } else {
+        typed = (ez_str){ prefs->name, strlen(prefs->name) };
+    }
+}
+<h1>Settings</h1>
+<p class="lead">Kept in cookies in your browser, nowhere else. They're <code>HttpOnly</code> and <code>SameSite=Lax</code>, which is what ezweb uses unless told otherwise.</p>
+@if (problem) {
+<p class="error" role="alert">@problem</p>
+}
+<form class="settings" method="post" action="/settings">
+  <label for="name">Your name</label>
+  <input id="name" name="name" value="@typed" maxlength="120" autocomplete="given-name">
+  <p class="hint">Shown in the header and on the home page. Leave it empty to be anonymous.</p>
+  <label class="check"><input type="checkbox" name="gst" value="inc"@raw(gst_checked ? " checked" : "")> Show prices including GST</label>
+  <p class="actions">
+    <button class="button" name="action" value="save">Save</button>
+    <button class="button ghost" name="action" value="clear">Clear my settings</button>
+  </p>
+</form>
+
+<h2>What happens when you save</h2>
+<ol class="steps">
+  <li>The browser posts the form to <code>/settings</code>.</li>
+  <li>The page checks the name, then answers <code>303 See Other</code> with three <code>Set-Cookie</code> headers: the name (percent-encoded, since cookies can't hold spaces), the GST choice, and a short-lived <code>flash</code> cookie.</li>
+  <li>The browser loads <code>/settings</code> again. Middleware reads the cookies into a request item for every page, and turns the flash cookie into the "saved" message, deleting it in the same response so the message shows once.</li>
+</ol>

@@ -1,0 +1,6 @@
+PUT /a/1/2/d HTTP/1.1
+Host: x
+Expect: 100-continue
+Content-Length: 2
+
+ok

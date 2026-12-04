@@ -1,0 +1,25 @@
+@* The status page: renders the body of every error response (404, 405, 500 and anything sent
+   with ez_res_error). The status and headers are already set when it runs. *@
+@status_page
+@layout layout
+@{
+    int status = ez_res_get_status(res);
+    ez_view_set(view, "title", status == 404 ? "Not found" : "Something went wrong");
+}
+<div class="oops">
+<p class="code">@status</p>
+@if (status == 404) {
+<h1>We couldn't find that</h1>
+<p>There's nothing at <code>@ez_req_path(req)</code>. It may have been a product we no longer stock.</p>
+<p><a class="button" href="/products">Browse the catalogue</a></p>
+} else if (status == 405) {
+<h1>That isn't allowed here</h1>
+<p>This address doesn't accept a <code>@ez_req_method_name(req)</code> request.</p>
+} else if (status >= 500) {
+<h1>Something broke on our side</h1>
+<p>The server hit a problem building this page. If you came from <a href="/about/errors">the error examples</a>, that was on purpose.</p>
+} else {
+<h1>We couldn't handle that request</h1>
+}
+<p><a href="/">Back to the shop</a></p>
+</div>

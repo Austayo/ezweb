@@ -1,0 +1,8 @@
+@params(const product *p)
+@include "store.h"
+<article class="card">
+  <p class="cat">@p->category</p>
+  <h3><a href="/products/@p->id">@p->name</a></h3>
+  <p class="unit">@p->unit</p>
+  <p class="buy">@partial(parts/price, p->price_cents) @partial(parts/stock, p->stock)</p>
+</article>

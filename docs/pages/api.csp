@@ -1,0 +1,168 @@
+@page "/api"
+@layout layout
+<p>Everything an application uses is declared in one header, <code>#include &lt;ez/ez.h&gt;</code>. Functions that return <code>int</code> return 0 on success and -1 on failure unless stated otherwise. Strings passed in are copied where they need to outlive the call, unless the entry says they must stay valid.</p>
+<ul>
+  <li><a href="#types">Types</a></li>
+  <li><a href="#strings">Strings</a></li>
+  <li><a href="#server">Server and setup</a></li>
+  <li><a href="#routes">Routes and static files</a></li>
+  <li><a href="#middleware">Middleware and status pages</a></li>
+  <li><a href="#request">Request</a></li>
+  <li><a href="#response">Response</a></li>
+  <li><a href="#typed">Typed writers</a></li>
+  <li><a href="#cookies">Cookies</a></li>
+  <li><a href="#views">Views</a></li>
+</ul>
+
+<h2 id="types">Types</h2>
+<dl class="terms">
+  <dt><code>ez_str</code></dt>
+  <dd>A string slice: <code>{ const char *ptr; size_t len; }</code>. Not NUL-terminated. Slices the framework returns are valid until the request ends.</dd>
+  <dt><code>ez_method</code></dt>
+  <dd><code>EZ_GET</code>, <code>EZ_HEAD</code>, <code>EZ_POST</code>, <code>EZ_PUT</code>, <code>EZ_PATCH</code>, <code>EZ_DELETE</code>, <code>EZ_OPTIONS</code>, or <code>EZ_METHOD_OTHER</code> for anything else.</dd>
+  <dt><code>ez_app</code>, <code>ez_req</code>, <code>ez_res</code>, <code>ez_next</code></dt>
+  <dd>Opaque: the app being set up, the current request, the response being built, and the rest of the middleware pipeline. Only used through pointers.</dd>
+  <dt><code>typedef int (*ez_handler)(ez_req *req, ez_res *res, void *ctx);</code></dt>
+  <dd>A request handler. Returns 0 (or more) when the response is ready, or a negative value for an internal error, which sends 500.</dd>
+  <dt><code>typedef int (*ez_setup_fn)(ez_app *app);</code></dt>
+  <dd>Called once in the master before the workers start. Returns 0, or -1 to stop the server starting.</dd>
+  <dt><code>typedef int (*ez_middleware)(ez_req *req, ez_res *res, ez_next *next, void *ctx);</code></dt>
+  <dd>A middleware function. See <a href="/middleware">Middleware</a>.</dd>
+  <dt><code>ez_cookie_opts</code></dt>
+  <dd>Options for <code>ez_res_cookie</code>: <code>path</code>, <code>domain</code>, <code>max_age</code>, <code>secure</code>, <code>allow_script</code>, <code>same_site</code>. Zero-initialise it and set what you need.</dd>
+  <dt><code>ez_view</code>, <code>typedef int (*ez_render_fn)(ez_req *req, ez_res *res, ez_view *view);</code></dt>
+  <dd>What a page hands its layout, and the shape of a generated render function. Pages use these; apps rarely touch them directly. <code>view-&gt;ctx</code> is public; treat the other fields as private.</dd>
+</dl>
+
+<h2 id="strings">Strings</h2>
+<dl class="terms">
+  <dt><code>EZ_LIT(s)</code></dt>
+  <dd>An <code>ez_str</code> for a string literal, worked out at compile time: <code>ez_str d = EZ_LIT("none");</code>. Only accepts literals.</dd>
+  <dt><code>bool ez_str_eq(ez_str a, const char *b);</code></dt>
+  <dd>True when <code>a</code> holds exactly the text <code>b</code>.</dd>
+  <dt><code>bool ez_str_ieq(ez_str a, const char *b);</code></dt>
+  <dd>The same, ignoring ASCII case.</dd>
+</dl>
+
+<h2 id="server">Server and setup</h2>
+<dl class="terms">
+  <dt><code>int ez_main(int argc, char **argv, ez_setup_fn setup);</code></dt>
+  <dd>Runs the server: reads the <a href="/config">command-line options</a>, calls <code>setup</code>, opens the port, starts one worker per CPU and supervises them until <code>SIGTERM</code> or <code>SIGINT</code>. Returns the process's exit code: 0 after a clean stop or <code>--help</code>, 2 for bad options, 1 if setup or start-up fails. Call it from <code>main</code> and return its result.</dd>
+</dl>
+
+<h2 id="routes">Routes and static files</h2>
+<dl class="terms">
+  <dt><code>int ez_route(ez_app *app, ez_method method, const char *pattern, ez_handler fn, void *ctx);</code></dt>
+  <dd>Adds a route. Patterns use literal segments, <code>:name</code> for one segment and <code>*name</code> for the rest of the path. Tried in registration order. A GET route also answers HEAD. Fails for a pattern that doesn't start with <code>/</code>, has too many segments or parameters, has an empty parameter name, or a <code>*name</code> that isn't last. See <a href="/routing">Routing</a>.</dd>
+  <dt><code>int ez_static(ez_app *app, const char *url_prefix, const char *dir);</code></dt>
+  <dd>Serves the files under <code>dir</code> at <code>url_prefix</code>. Opens the directory immediately (relative to the starting directory) and fails if it can't. See <a href="/static">Static files</a>.</dd>
+</dl>
+
+<h2 id="middleware">Middleware and status pages</h2>
+<dl class="terms">
+  <dt><code>int ez_use(ez_app *app, ez_middleware fn, void *ctx);</code></dt>
+  <dd>Adds middleware. The first added runs outermost. At most 16.</dd>
+  <dt><code>int ez_call_next(ez_next *next);</code></dt>
+  <dd>From inside middleware: runs the next middleware, or the handler after the last one. Call it at most once. Returns what the rest of the pipeline returned.</dd>
+  <dt><code>int ez_status_pages(ez_app *app, ez_handler fn, void *ctx);</code></dt>
+  <dd>Sets the handler that writes the body of error responses (404 and 405 from routing, 500 after a failure, and <code>ez_res_error</code>). The status and headers are set when it runs. If it fails, changes the status or sends a file, the plain-text page is sent. A page marked <code>@@status_page</code> registers itself with this.</dd>
+</dl>
+
+<h2 id="request">Request</h2>
+<dl class="terms">
+  <dt><code>ez_method ez_req_method(const ez_req *req);</code></dt>
+  <dd>The method, or <code>EZ_METHOD_OTHER</code>.</dd>
+  <dt><code>ez_str ez_req_method_name(const ez_req *req);</code></dt>
+  <dd>The method as sent.</dd>
+  <dt><code>ez_str ez_req_path(const ez_req *req);</code></dt>
+  <dd>The path as sent, still percent-encoded, without the query string.</dd>
+  <dt><code>ez_str ez_req_query_string(const ez_req *req);</code></dt>
+  <dd>The part after <code>?</code>, undecoded, or empty.</dd>
+  <dt><code>ez_str ez_req_body(const ez_req *req);</code></dt>
+  <dd>The whole request body (already received in full).</dd>
+  <dt><code>bool ez_req_header(const ez_req *req, const char *name, ez_str *out);</code></dt>
+  <dd>The first header with that name, ignoring case. False if absent. <code>out</code> may be <code>NULL</code>.</dd>
+  <dt><code>bool ez_req_param(const ez_req *req, const char *name, ez_str *out);</code></dt>
+  <dd>A <code>:name</code> parameter (percent-decoded) or <code>*name</code> parameter (still encoded) from the matched route.</dd>
+  <dt><code>bool ez_req_query(const ez_req *req, const char *name, ez_str *out);</code></dt>
+  <dd>The first query-string value for <code>name</code>, percent-decoded, with <code>+</code> as a space.</dd>
+  <dt><code>bool ez_req_form(const ez_req *req, const char *name, ez_str *out);</code></dt>
+  <dd>The first value for <code>name</code> in a form post (<code>application/x-www-form-urlencoded</code>), decoded like a query value. False for any other content type.</dd>
+  <dt><code>bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out);</code></dt>
+  <dd>A cookie by exact name, as sent, without surrounding quotes.</dd>
+  <dt><code>void *ez_req_alloc(ez_req *req, size_t size);</code></dt>
+  <dd>Memory, aligned for any type, freed automatically when the request ends. <code>NULL</code> past the per-request limit.</dd>
+  <dt><code>int ez_req_set_item(ez_req *req, const char *key, void *value);</code></dt>
+  <dd>Stores a value under a key for the rest of the request; replaces an existing key. The key and value must stay valid for the request. At most 8 keys; -1 when full.</dd>
+  <dt><code>void *ez_req_item(const ez_req *req, const char *key);</code></dt>
+  <dd>The value stored under <code>key</code>, or <code>NULL</code>.</dd>
+</dl>
+
+<h2 id="response">Response</h2>
+<dl class="terms">
+  <dt><code>void ez_res_status(ez_res *res, int status);</code></dt>
+  <dd>Sets the status. The default is 200.</dd>
+  <dt><code>int ez_res_get_status(const ez_res *res);</code></dt>
+  <dd>The status as it stands.</dd>
+  <dt><code>int ez_res_header(ez_res *res, const char *name, const char *value);</code></dt>
+  <dd>Adds a header (both strings are copied). <code>Content-Type</code> and <code>Location</code> replace an earlier value. Refuses invalid names, values with control characters, and <code>Content-Length</code>, <code>Transfer-Encoding</code>, <code>Connection</code>, <code>Keep-Alive</code>, <code>Date</code> and <code>Upgrade</code>.</dd>
+  <dt><code>int ez_res_write(ez_res *res, const void *data, size_t len);</code></dt>
+  <dd>Appends bytes to the body. -1 once the body would pass the size limit (the server then sends 500).</dd>
+  <dt><code>int ez_res_puts(ez_res *res, const char *s);</code></dt>
+  <dd>Appends a C string, unescaped.</dd>
+  <dt><code>int ez_res_html(ez_res *res, const char *s, size_t len);</code></dt>
+  <dd>Appends text HTML-escaped: <code>&amp; &lt; &gt; " '</code>.</dd>
+  <dt><code>int ez_res_printf(ez_res *res, const char *fmt, ...);</code></dt>
+  <dd>Appends formatted text, unescaped. The format is checked at compile time.</dd>
+  <dt><code>int ez_res_redirect(ez_res *res, int status, const char *location);</code></dt>
+  <dd>Redirects with 301, 302, 303, 307 or 308 and an empty body, keeping headers already set. Fails for any other status or a location with control characters. Only redirect to locations you built or checked.</dd>
+  <dt><code>int ez_res_error(ez_res *res, int status);</code></dt>
+  <dd>Throws away the response so far and sends an error page for <code>status</code> (400–599; anything else becomes 500), through the status page if there is one. Keeps headers that middleware set before calling next. Returns 0.</dd>
+</dl>
+
+<h2 id="typed">Typed writers</h2>
+<dl class="terms">
+  <dt><code>ez_res_out(res, x)</code></dt>
+  <dd>Writes any string (<code>char *</code>, <code>const char *</code>), <code>ez_str</code>, <code>char</code>, integer, <code>bool</code>, <code>float</code> or <code>double</code>, choosing the writer from the type. Strings and characters are HTML-escaped. A C11 <code>_Generic</code> macro, so not available in C++. <code>@@value</code> in a page uses it.</dd>
+  <dt><code>ez_res_raw(res, x)</code></dt>
+  <dd>The same, with strings written unescaped. <code>@@raw(value)</code> in a page uses it.</dd>
+  <dt><code>int ez_res_out_cstr(ez_res *res, const char *s);</code> <code>int ez_res_out_str(ez_res *res, ez_str s);</code></dt>
+  <dd>A string, escaped. A <code>NULL</code> C string writes nothing.</dd>
+  <dt><code>int ez_res_raw_cstr(ez_res *res, const char *s);</code> <code>int ez_res_raw_str(ez_res *res, ez_str s);</code></dt>
+  <dd>A string, unescaped.</dd>
+  <dt><code>int ez_res_out_char(ez_res *res, char c);</code></dt>
+  <dd>One character, escaped.</dd>
+  <dt><code>int ez_res_out_ll(ez_res *res, long long v);</code> <code>int ez_res_out_ull(ez_res *res, unsigned long long v);</code></dt>
+  <dd>An integer in decimal.</dd>
+  <dt><code>int ez_res_out_double(ez_res *res, double v);</code></dt>
+  <dd>A floating-point value, with <code>%g</code>.</dd>
+  <dt><code>int ez_res_out_bool(ez_res *res, bool v);</code></dt>
+  <dd><code>true</code> or <code>false</code>.</dd>
+</dl>
+
+<h2 id="cookies">Cookies</h2>
+<dl class="terms">
+  <dt><code>int ez_res_cookie(ez_res *res, const char *name, const char *value, const ez_cookie_opts *opts);</code></dt>
+  <dd>Adds a <code>Set-Cookie</code> header. <code>opts</code> may be <code>NULL</code>: <code>Path=/</code>, no <code>Domain</code>, a session cookie, <code>HttpOnly</code>, <code>SameSite=Lax</code>. <code>max_age</code> is seconds; 0 means until the browser closes and -1 deletes the cookie. Fails for a name that isn't a token, a value with a space, quote, comma, semicolon, backslash or control character, an unknown <code>same_site</code>, or <code>SameSite=None</code> without <code>secure</code>. See <a href="/responses#cookies">Cookies</a>.</dd>
+</dl>
+
+<h2 id="views">Views</h2>
+<p>Generated page code calls these; a hand-written handler can too, to render a page body and layout of its own.</p>
+<dl class="terms">
+  <dt><code>void ez_view_init(ez_view *view, void *ctx);</code></dt>
+  <dd>Prepares an empty view carrying <code>ctx</code>.</dd>
+  <dt><code>int ez_view_set(ez_view *view, const char *key, const char *value);</code></dt>
+  <dd>Sets a string value for the layout, replacing an earlier one. The value must stay valid for the request. -1 when all 8 are used.</dd>
+  <dt><code>const char *ez_view_get(const ez_view *view, const char *key);</code></dt>
+  <dd>The value for <code>key</code>, or <code>NULL</code>.</dd>
+  <dt><code>int ez_view_render(ez_req *req, ez_res *res, ez_view *view, ez_render_fn body, ez_render_fn layout);</code></dt>
+  <dd>Sets <code>Content-Type</code> to HTML unless one is set, runs <code>body</code>, then (if <code>layout</code> isn't <code>NULL</code>, and the body didn't fail, redirect or send an error) moves the body's output into the view and runs <code>layout</code>.</dd>
+  <dt><code>int ez_view_write_body(ez_res *res, const ez_view *view);</code></dt>
+  <dd>Writes the captured body. <code>@@render_body()</code>.</dd>
+  <dt><code>int ez_view_write_section(ez_res *res, const ez_view *view, const char *name);</code></dt>
+  <dd>Writes a section, or nothing if it wasn't defined. <code>@@render_section("name")</code>.</dd>
+  <dt><code>bool ez_view_has_section(const ez_view *view, const char *name);</code></dt>
+  <dd>Whether the page defined that section.</dd>
+  <dt><code>size_t ez_view_section_begin(ez_res *res);</code> <code>int ez_view_section_end(ez_res *res, ez_view *view, const char *name, size_t mark);</code></dt>
+  <dd>Capture a section: everything written between the two calls is moved out of the body into the view under <code>name</code> (which must stay valid for the request). At most 8 sections. <code>@@section</code> generates these.</dd>
+</dl>

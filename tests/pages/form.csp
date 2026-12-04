@@ -1,0 +1,14 @@
+@page "/form" GET POST
+@layout layout
+@if (ez_req_method(req) == EZ_POST) {
+    @{
+        ez_str who;
+        if (!ez_req_form(req, "who", &who) || who.len == 0)
+            return ez_res_error(res, 422);
+        if (ez_res_cookie(res, "who", "set", NULL) != 0)
+            return -1;
+        return ez_res_redirect(res, 303, "/form?done=1");
+    }
+}
+@{ ez_view_set(view, "title", "Form"); }
+<form method="post"><input name="who"></form>

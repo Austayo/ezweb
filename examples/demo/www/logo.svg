@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Bluegum Hardware">
+  <rect width="64" height="64" rx="14" fill="#2f6b4f"/>
+  <path d="M46 12C30 14 16 26 17 44c0 3 1 6 2 8 2-1 4-1 7-2 15-4 24-19 20-38z" fill="#9fd3b5"/>
+  <path d="M19 52c5-12 12-22 23-33" fill="none" stroke="#2f6b4f" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M25 40l-4-7M30 33l-2-8M35 27l1-7M28 36l8 0M33 30l7-2" fill="none" stroke="#2f6b4f" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="48" cy="48" r="5" fill="#e3a64f"/>
+</svg>

@@ -1,0 +1,86 @@
+@* The layout every documentation page renders inside. *@
+@include <string.h>
+@include "site.h"
+@{
+    int idx = site_index(ez_req_path(req));
+    const site_page *cur = idx >= 0 ? &site_pages[idx] : NULL;
+    const char *title = ez_view_get(view, "title");
+    if (!title)
+        title = cur ? cur->title : "ezweb";
+    const char *theme = ez_req_item(req, "theme");
+    if (!theme)
+        theme = "auto";
+    static const char *const themes[] = { "light", "dark", "auto" };
+    static const char *const theme_names[] = { "Light", "Dark", "Auto" };
+}
+<!doctype html>
+<html lang="en-AU" data-theme="@theme">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@title · ezweb docs</title>
+@if (cur && cur->summary) {
+<meta name="description" content="@cur->summary">
+}
+<link rel="stylesheet" href="/static/site.css">
+<link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip" href="#content">Skip to the content</a>
+<header class="top">
+  <input type="checkbox" id="menu" class="menu-toggle" aria-label="Show the menu">
+  <label for="menu" class="menu-button" aria-hidden="true"><span></span><span></span><span></span></label>
+  <a class="brand" href="/">
+    <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7" class="logo-box"/><path d="M9 11h14M9 16h9M9 21h14" class="logo-lines"/></svg>
+    <span>ezweb</span><small>docs</small>
+  </a>
+  <form class="search" action="/search" method="get" role="search">
+    <input type="search" name="q" placeholder="Search the docs" aria-label="Search the docs">
+  </form>
+  <form class="theme" action="/theme" method="post" aria-label="Colour theme">
+    <input type="hidden" name="back" value="@ez_req_path(req)">
+    @for (int t = 0; t < 3; t++) {
+    <button name="theme" value="@themes[t]" aria-pressed="@(strcmp(theme, themes[t]) == 0 ? "true" : "false")">@theme_names[t]</button>
+    }
+  </form>
+  <nav class="side" aria-label="Documentation">
+    @for (size_t i = 0; i < site_npages; i++) {
+    @if (i == 0 || strcmp(site_pages[i].section, site_pages[i - 1].section) != 0) {
+    @if (i > 0) {
+    </ul>
+    }
+    <h2>@site_pages[i].section</h2>
+    <ul>
+    }
+      <li><a href="@site_pages[i].path"@raw(cur == &site_pages[i] ? " aria-current=\"page\"" : "")>@site_pages[i].title</a>@if (site_pages[i].status == SITE_DESIGN || site_pages[i].status == SITE_PROPOSED) {<span class="dot @site_status_class(site_pages[i].status)" title="@site_status_label(site_pages[i].status)"></span>}</li>
+    }
+    </ul>
+  </nav>
+</header>
+<main class="content" id="content">
+@if (cur && cur->status != SITE_NONE) {
+<p class="status @site_status_class(cur->status)"><strong>@site_status_label(cur->status).</strong> @site_status_text(cur->status)</p>
+}
+@if (!ez_view_get(view, "hide_title")) {
+<h1>@title</h1>
+@if (cur && cur->summary) {
+<p class="lead">@cur->summary</p>
+}
+}
+@render_body()
+@if (cur) {
+<nav class="pager" aria-label="Previous and next page">
+@if (idx > 0) {
+<a class="prev" href="@site_pages[idx - 1].path"><small>Previous</small>@site_pages[idx - 1].title</a>
+}
+@if ((size_t)idx + 1 < site_npages) {
+<a class="next" href="@site_pages[idx + 1].path"><small>Next</small>@site_pages[idx + 1].title</a>
+}
+</nav>
+}
+<footer class="foot">
+<p>ezweb documentation, served by ezweb from pages compiled to C. ezweb is source-available under the Apache License 2.0 with the Commons Clause: see <a href="/licence">Licence</a>.</p>
+</footer>
+</main>
+</body>
+</html>

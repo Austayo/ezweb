@@ -1,0 +1,46 @@
+@page "/testing"
+@layout layout
+<h2 id="presets">Build presets</h2>
+<table>
+  <thead><tr><th>Preset</th><th>What it's for</th></tr></thead>
+  <tbody>
+    <tr><td><code>debug</code></td><td>GCC with AddressSanitizer and UndefinedBehaviorSanitizer. Use it while developing.</td></tr>
+    <tr><td><code>release</code></td><td>Optimised and hardened, as it would be deployed.</td></tr>
+    <tr><td><code>clang</code></td><td>Clang with the sanitizers, optimised, to catch what GCC misses.</td></tr>
+    <tr><td><code>fuzz</code></td><td>The libFuzzer harness (Clang only).</td></tr>
+  </tbody>
+</table>
+<pre><code>cmake --preset debug &amp;&amp; cmake --build --preset debug &amp;&amp; ctest --preset debug</code></pre>
+<p>Warnings are errors in every preset; configure with <code>-DEZ_WERROR=OFF</code> to relax that while experimenting. With the sanitizers on, a memory error or undefined behaviour (an overflow, a bad shift, a misaligned access) stops the program on the spot with a report, instead of corrupting something quietly.</p>
+
+<h2 id="suites">ezweb's own tests</h2>
+<table>
+  <thead><tr><th>Suite</th><th>What it covers</th></tr></thead>
+  <tbody>
+    <tr><td><strong>unit</strong> <code>tests/unit.c</code></td><td>The parser, with every test request fed in every possible split; pipelining, bodies and limits; request-smuggling and header-injection attempts; the router, query strings, static path checks, and building responses.</td></tr>
+    <tr><td><strong>pages</strong> <code>tests/pages_test.c</code></td><td>Real <code>.csp</code> pages compiled by <code>ez_cspc</code> and driven through the parser, router and pipeline: exact output including whitespace, escaping, layouts (nested too), sections, partials, status pages, middleware order and headers on errors, forms, redirects, cookies and items. It also feeds <code>ez_cspc</code> broken pages and checks each error message and position, and that <code>#line</code> directives point at the <code>.csp</code> file.</td></tr>
+    <tr><td><strong>integration</strong> <code>tests/itest.c</code></td><td>Starts the example app as a real server on a random port and talks to it over TCP: pages, escaping, keep-alive, pipelining, HEAD and HTTP/1.0; static files with ETags, redirects, a 3 MB file and twelve attempts to escape the directory; POST bodies and <code>100-continue</code>; the 400, 413 and 431 paths; slow and idle clients; killing a worker mid-request; two rolling restarts under constant load from four clients, which must not drop a single request; and a graceful stop with a request in flight.</td></tr>
+  </tbody>
+</table>
+<p>The integration test leaves the server's log in <code>build/&lt;preset&gt;/itest-server.log</code>.</p>
+
+<h2 id="fuzz">Fuzzing</h2>
+<pre><code>cmake --preset fuzz &amp;&amp; cmake --build --preset fuzz
+mkdir -p /tmp/ezfuzz
+build/fuzz/fuzz_http -max_total_time=600 /tmp/ezfuzz fuzz/corpus</code></pre>
+<p>The fuzzer feeds arbitrary bytes, split into arbitrary reads, through the parser, path splitting, routing, query, form and cookie reading, static path checks and response headers. Along the way it checks invariants, for example that an accepted static path never contains <code>..</code> or a dotfile, and that a response never contains a bare CR or LF. libFuzzer keeps inputs that reach new code in <code>/tmp/ezfuzz</code>, so later runs pick up where earlier ones stopped. The current code has run millions of inputs without a crash.</p>
+
+<h2 id="your-app">Testing your own app</h2>
+<h3 id="black-box">Run it and make requests</h3>
+<p>The most useful test for an app is the one this documentation site uses: start the real server on a free port, request every page, and check the answers. It tests the pages, the layouts, the middleware and the static files together, exactly as a browser would meet them. This site's test is a short Python script, registered with CTest:</p>
+<pre><code>enable_testing()
+find_package(Python3 COMPONENTS Interpreter)
+add_test(NAME smoke
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.py
+                 $&lt;TARGET_FILE:ezweb-docs&gt; ${CMAKE_CURRENT_SOURCE_DIR}/www)</code></pre>
+<p>It starts the server, follows every link from every page, and fails on any broken link or missing anchor, unbalanced HTML, a page without exactly one <code>&lt;h1&gt;</code>, missing escaping in the search page and the 404 page, or a theme cookie that is set or refused wrongly. Build the app with the <code>debug</code> preset (or <code>-DEZ_SANITIZE=ON</code>) when running it, so the sanitizers watch the server while the test drives it; the test also fails if the server's log shows a sanitizer report.</p>
+<h3 id="unit">Test plain C directly</h3>
+<p>Keep logic that doesn't need a request (calculations, parsing, formatting) in ordinary C functions in their own files, and test them with an ordinary test program. Pages then only call them, which keeps the pages short.</p>
+<h3 id="sanitize">Sanitizers in your build</h3>
+<p>Linking your program with the <code>ez_flags</code> target gives it the same warnings, hardening and, when <code>EZ_SANITIZE</code> is on, the same sanitizers as ezweb itself:</p>
+<pre><code>cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DEZ_SANITIZE=ON</code></pre>

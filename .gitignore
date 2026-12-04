@@ -1,0 +1,15 @@
+# Build output (the framework, docs/ and examples/demo/ each build into their own build/)
+build/
+
+# Test and fuzz leftovers
+*.log
+fuzz/corpus-run/
+crash-*
+leak-*
+timeout-*
+oom-*
+
+# Editors
+.vs/
+.vscode/
+*.swp

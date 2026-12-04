@@ -1,0 +1,2 @@
+@params(const char *name, int n)
+@n=@name

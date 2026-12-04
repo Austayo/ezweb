@@ -1,0 +1,231 @@
+/*
+ * ezweb: a small, fast web framework for embedded Linux.
+ * Public API. Everything an application needs is in this header.
+ */
+#ifndef EZ_EZ_H
+#define EZ_EZ_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A string slice. Not NUL-terminated unless stated. */
+typedef struct ez_str {
+    const char *ptr;
+    size_t len;
+} ez_str;
+
+/* An ez_str for a string literal. */
+#define EZ_LIT(s) ((ez_str){ "" s, sizeof(s) - 1 })
+
+/* True when a holds exactly the text b; ez_str_ieq ignores ASCII case. */
+bool ez_str_eq(ez_str a, const char *b);
+bool ez_str_ieq(ez_str a, const char *b);
+
+typedef enum ez_method {
+    EZ_METHOD_OTHER = 0,
+    EZ_GET,
+    EZ_HEAD,
+    EZ_POST,
+    EZ_PUT,
+    EZ_PATCH,
+    EZ_DELETE,
+    EZ_OPTIONS
+} ez_method;
+
+typedef struct ez_app ez_app;
+typedef struct ez_req ez_req;
+typedef struct ez_res ez_res;
+typedef struct ez_next ez_next;
+
+/* A request handler. Return 0 once the response is ready, or -1 for an internal error: the server
+ * then throws away whatever the handler wrote and sends 500. */
+typedef int (*ez_handler)(ez_req *req, ez_res *res, void *ctx);
+
+/* Called once in the master process before the workers start. Register routes here.
+ * Return 0, or -1 to stop the server from starting. */
+typedef int (*ez_setup_fn)(ez_app *app);
+
+/* Runs the server: reads the command-line options, calls setup, starts one worker per CPU and
+ * supervises them until SIGTERM or SIGINT. Returns the process exit code. Run with --help to see
+ * the options. */
+int ez_main(int argc, char **argv, ez_setup_fn setup);
+
+// ---- Routes ----
+// Patterns are matched segment by segment, in the order they were registered:
+//   "/jobs"           literal
+//   "/jobs/:id"       ":name" captures one non-empty segment, percent-decoded
+//   "/files/*rest"    "*name" captures the rest of the path (zero or more segments, still
+//                     percent-encoded). Only allowed as the last segment.
+// A GET route also answers HEAD. Returns 0, or -1 for a bad pattern or out of memory.
+int ez_route(ez_app *app, ez_method method, const char *pattern, ez_handler fn, void *ctx);
+
+/* Serves the files under dir at url_prefix, for example ez_static(app, "/static", "www").
+ * The directory is opened straight away, so a relative path is relative to the directory the
+ * server was started in. Files whose names start with "." are never served, and nothing outside
+ * dir can be reached, including through symlinks. */
+int ez_static(ez_app *app, const char *url_prefix, const char *dir);
+
+/* ---- Middleware ----
+ * Middleware runs around every routed request, in the order it was added: the first one added
+ * is the outermost. It runs for 404 and 405 answers too, but not for requests the server rejects
+ * before routing (malformed requests, oversized headers and bodies).
+ *
+ *   static int timing(ez_req *req, ez_res *res, ez_next *next, void *ctx)
+ *   {
+ *       ez_res_header(res, "X-Frame-Options", "DENY");   // before the handler
+ *       int rc = ez_call_next(next);                      // the rest of the pipeline
+ *       ...                                               // after the handler
+ *       return rc;
+ *   }
+ *
+ * Not calling ez_call_next() ends the request there (for example a redirect to a sign-in page).
+ * Return what ez_call_next() returned, 0, or -1 for an internal error (500). At most 16. */
+typedef int (*ez_middleware)(ez_req *req, ez_res *res, ez_next *next, void *ctx);
+int ez_use(ez_app *app, ez_middleware fn, void *ctx);
+/* Runs the next middleware, or the handler after the last one. Call it at most once. */
+int ez_call_next(ez_next *next);
+
+/* Sets the handler that writes the body of error responses: 404 and 405 from routing, 500 when a
+ * handler fails, and anything sent with ez_res_error(). The status and headers are already set
+ * when it runs; ez_res_get_status() says which error it is. If it fails, the plain-text error
+ * page is sent instead. A .csp page marked @status_page registers itself with this. */
+int ez_status_pages(ez_app *app, ez_handler fn, void *ctx);
+
+/* ---- Request ---- */
+ez_method ez_req_method(const ez_req *req);
+ez_str ez_req_method_name(const ez_req *req);
+ez_str ez_req_path(const ez_req *req);          /* as sent, still percent-encoded */
+ez_str ez_req_query_string(const ez_req *req);  /* the part after '?', or empty */
+ez_str ez_req_body(const ez_req *req);
+/* Header lookup, ignoring case. Returns false when the header is absent. out may be NULL. */
+bool ez_req_header(const ez_req *req, const char *name, ez_str *out);
+/* A ":name" or "*name" route parameter. */
+bool ez_req_param(const ez_req *req, const char *name, ez_str *out);
+/* The first query-string value for name, percent-decoded with '+' read as a space. */
+bool ez_req_query(const ez_req *req, const char *name, ez_str *out);
+/* The first value for name in an HTML form post (Content-Type
+ * application/x-www-form-urlencoded), decoded like ez_req_query. False for any other body. */
+bool ez_req_form(const ez_req *req, const char *name, ez_str *out);
+/* A cookie the browser sent, by exact name. The value is returned as sent, without quotes. */
+bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out);
+/* Memory that lasts until the response has been built. NULL past the per-request limit. */
+void *ez_req_alloc(ez_req *req, size_t size);
+/* A small per-request store for passing data from middleware to handlers and pages. Keys are
+ * compared as strings; the key and value must stay valid for the whole request (string literals,
+ * or memory from ez_req_alloc). At most 8 keys. ez_req_set_item returns 0, or -1 when full. */
+int ez_req_set_item(ez_req *req, const char *key, void *value);
+void *ez_req_item(const ez_req *req, const char *key);
+
+/* ---- Response ----
+ * The status defaults to 200 and Content-Type to "text/plain; charset=utf-8". */
+void ez_res_status(ez_res *res, int status);
+int ez_res_get_status(const ez_res *res);
+/* Adds a header. Refuses names that aren't valid header names, values containing control
+ * characters (so no CR/LF injection), and the headers the server manages itself:
+ * Content-Length, Transfer-Encoding, Connection, Keep-Alive, Date, Upgrade. Content-Type and
+ * Location replace an earlier value; other headers can repeat. Returns 0 or -1. */
+int ez_res_header(ez_res *res, const char *name, const char *value);
+/* Body writers. They return -1 once the response passes the size limit; the server then sends 500. */
+int ez_res_write(ez_res *res, const void *data, size_t len);
+int ez_res_puts(ez_res *res, const char *s);
+/* Writes text HTML-escaped (& < > " '). Use this for anything that came from a user. */
+int ez_res_html(ez_res *res, const char *s, size_t len);
+int ez_res_printf(ez_res *res, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+/* Redirects with status 301, 302, 303, 307 or 308 and an empty body. Headers already set, such as
+ * cookies, are kept. location must not contain control characters. Returns 0 or -1, so a handler
+ * can end with `return ez_res_redirect(res, 303, "/done");`. Only redirect to a URL you built or
+ * checked yourself: a location taken straight from the request is an open redirect. */
+int ez_res_redirect(ez_res *res, int status, const char *location);
+/* Throws away the response so far and sends an error page for status (400 to 599), through the
+ * status page handler if there is one. Headers added by middleware before it called
+ * ez_call_next() are kept; headers the handler added are dropped. Returns 0, so a handler can end
+ * with `return ez_res_error(res, 404);`. */
+int ez_res_error(ez_res *res, int status);
+
+typedef struct ez_cookie_opts {
+    const char *path;      /* default "/" */
+    const char *domain;    /* default: none, so only this host gets it */
+    long max_age;          /* seconds; 0 means until the browser closes, -1 deletes the cookie */
+    bool secure;           /* only send over HTTPS */
+    bool allow_script;     /* let page scripts read it (off by default: HttpOnly) */
+    const char *same_site; /* "Lax" (default), "Strict" or "None" (needs secure) */
+} ez_cookie_opts;
+/* Adds a Set-Cookie header. opts may be NULL for the defaults. Refuses names that aren't tokens,
+ * values with characters cookies can't carry (space, quote, comma, semicolon, backslash, control
+ * characters), and SameSite=None without secure. Returns 0 or -1. */
+int ez_res_cookie(ez_res *res, const char *name, const char *value, const ez_cookie_opts *opts);
+
+/* Typed writers, used by ez_res_out() and ez_res_raw() below and by .csp pages. A NULL string
+ * writes nothing. Doubles are written with "%g". */
+int ez_res_out_cstr(ez_res *res, const char *s);   /* escaped */
+int ez_res_out_str(ez_res *res, ez_str s);         /* escaped */
+int ez_res_raw_cstr(ez_res *res, const char *s);   /* as is */
+int ez_res_raw_str(ez_res *res, ez_str s);         /* as is */
+int ez_res_out_char(ez_res *res, char c);          /* escaped */
+int ez_res_out_ll(ez_res *res, long long v);
+int ez_res_out_ull(ez_res *res, unsigned long long v);
+int ez_res_out_double(ez_res *res, double v);
+int ez_res_out_bool(ez_res *res, bool v);          /* "true" or "false" */
+
+#ifndef __cplusplus
+/* Writes any string, ez_str, character, integer, bool or floating-point value, picking the writer
+ * from the type. ez_res_out() HTML-escapes strings; ez_res_raw() writes them as they are. */
+#define EZ_NUMERIC_WRITERS_                                                                       \
+    _Bool: ez_res_out_bool, signed char: ez_res_out_ll, short: ez_res_out_ll, int: ez_res_out_ll,  \
+    long: ez_res_out_ll, long long: ez_res_out_ll, unsigned char: ez_res_out_ull,                  \
+    unsigned short: ez_res_out_ull, unsigned: ez_res_out_ull, unsigned long: ez_res_out_ull,       \
+    unsigned long long: ez_res_out_ull, float: ez_res_out_double, double: ez_res_out_double,       \
+    char: ez_res_out_char
+#define ez_res_out(res, x)                                                                        \
+    _Generic((x), char *: ez_res_out_cstr, const char *: ez_res_out_cstr,                         \
+             ez_str: ez_res_out_str, EZ_NUMERIC_WRITERS_)((res), (x))
+#define ez_res_raw(res, x)                                                                        \
+    _Generic((x), char *: ez_res_raw_cstr, const char *: ez_res_raw_cstr,                         \
+             ez_str: ez_res_raw_str, EZ_NUMERIC_WRITERS_)((res), (x))
+#endif
+
+/* ---- Views (used by .csp pages) ----
+ * A view carries what a page hands to its layout: the rendered body, named sections and a few
+ * string values such as the title. The fields are private; use the functions. */
+#define EZ_VIEW_MAX_SECTIONS 8
+#define EZ_VIEW_MAX_VARS     8
+typedef struct ez_view {
+    void *ctx; /* the ctx given to the pages' register function */
+    ez_str body;
+    struct {
+        const char *name;
+        ez_str html;
+    } sections[EZ_VIEW_MAX_SECTIONS];
+    size_t nsections;
+    struct {
+        const char *key, *value;
+    } vars[EZ_VIEW_MAX_VARS];
+    size_t nvars;
+} ez_view;
+
+typedef int (*ez_render_fn)(ez_req *req, ez_res *res, ez_view *view);
+
+void ez_view_init(ez_view *view, void *ctx);
+/* String values for the layout, such as "title". The value must stay valid for the request.
+ * Setting a key again replaces it. Returns 0, or -1 when all EZ_VIEW_MAX_VARS are used. */
+int ez_view_set(ez_view *view, const char *key, const char *value);
+const char *ez_view_get(const ez_view *view, const char *key); /* NULL when not set */
+/* Sets Content-Type to HTML, renders body, then renders layout (if not NULL) around it. When the
+ * body redirects or calls ez_res_error(), the layout is skipped. */
+int ez_view_render(ez_req *req, ez_res *res, ez_view *view, ez_render_fn body, ez_render_fn layout);
+int ez_view_write_body(ez_res *res, const ez_view *view);
+int ez_view_write_section(ez_res *res, const ez_view *view, const char *name);
+bool ez_view_has_section(const ez_view *view, const char *name);
+/* Capturing a section: everything written between begin and end is moved into the view. */
+size_t ez_view_section_begin(ez_res *res);
+int ez_view_section_end(ez_res *res, ez_view *view, const char *name, size_t mark);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

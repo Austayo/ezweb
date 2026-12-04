@@ -1,0 +1,4 @@
+@status_page
+@layout layout
+@{ ez_view_set(view, "title", "Oops"); }
+<h1>Error @ez_res_get_status(res)</h1>

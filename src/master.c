@@ -1,0 +1,498 @@
+/* The master process: reads options, sets up the app, opens the listening socket, drops root,
+ * then starts and supervises the workers.
+ *
+ *   SIGTERM / SIGINT  graceful stop: workers finish what they're doing, then exit
+ *   SIGHUP            rolling restart: new workers start, old ones drain and exit
+ *   a worker crashes  it is restarted (after a second if it keeps crashing straight away)
+ */
+#include "ez_internal.h"
+
+#include <errno.h>
+#include <getopt.h>
+#include <grp.h>
+#include <netdb.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_WORKERS  64
+#define MAX_RETIRING (MAX_WORKERS * 4)
+#define RESPAWN_MS   1000
+
+pid_t ez_master_pid;
+
+/* ---- App ---- */
+
+int ez_route(ez_app *app, ez_method method, const char *pattern, ez_handler fn, void *ctx)
+{
+    if (!app)
+        return -1;
+    int rc = ez_router_add(&app->router, method, pattern, fn, ctx);
+    if (rc != 0)
+        ez_log(EZ_LOG_ERROR, "bad route pattern: %s", pattern ? pattern : "(null)");
+    return rc;
+}
+
+void ez_app_free(ez_app *app)
+{
+    ez_router_free(&app->router);
+    for (size_t i = 0; i < app->nmounts; i++) {
+        close(app->mounts[i]->dirfd);
+        free(app->mounts[i]);
+    }
+    app->nmounts = 0;
+}
+
+/* ---- Options ---- */
+
+static void config_defaults(ez_config *c)
+{
+    memset(c, 0, sizeof *c);
+    c->bind = "0.0.0.0";
+    c->port = "8080";
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    c->workers = cpus < 1 ? 1u : cpus > MAX_WORKERS ? MAX_WORKERS : (unsigned)cpus;
+    c->max_conns = 1024;
+    c->limits.max_header_bytes = 16 * 1024;
+    c->limits.max_body_bytes = 1024 * 1024;
+    c->limits.max_headers = EZ_MAX_HEADERS;
+    c->max_response_bytes = 16 * 1024 * 1024;
+    c->request_memory = 1024 * 1024;
+    c->header_timeout_ms = 10000;
+    c->body_timeout_ms = 30000;
+    c->keepalive_timeout_ms = 5000;
+    c->write_timeout_ms = 30000;
+    c->drain_timeout_ms = 10000;
+    c->max_requests_per_conn = 1000;
+    c->access_log = true;
+}
+
+static void usage(FILE *f, const char *prog)
+{
+    fprintf(f,
+            "Usage: %s [options]\n"
+            "  -b, --bind ADDR             address to listen on (default 0.0.0.0)\n"
+            "  -p, --port PORT             port to listen on (default 8080)\n"
+            "  -w, --workers N             worker processes (default: one per CPU)\n"
+            "  -u, --user NAME             user to switch to after binding (when started as root)\n"
+            "      --max-conns N           open connections per worker (default 1024)\n"
+            "      --max-header-bytes N    request target plus headers (default 16k)\n"
+            "      --max-body-bytes N      request body (default 1m)\n"
+            "      --header-timeout MS     time allowed to send a request's headers (default 10000)\n"
+            "      --keepalive-timeout MS  idle time before a keep-alive connection closes (default 5000)\n"
+            "      --drain-timeout MS      time workers get to finish when stopping (default 10000)\n"
+            "      --log-level LEVEL       error, warn, info or debug (default info)\n"
+            "  -q, --quiet                 no access log\n"
+            "  -h, --help                  this help\n"
+            "Sizes take a k or m suffix.\n",
+            prog);
+}
+
+static int parse_number(const char *s, unsigned long long min, unsigned long long max,
+                        unsigned long long *out)
+{
+    if (!s || !*s || *s == '-')
+        return -1;
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s)
+        return -1;
+    unsigned long long mult = 1;
+    if (*end == 'k' || *end == 'K')
+        mult = 1024;
+    else if (*end == 'm' || *end == 'M')
+        mult = 1024 * 1024;
+    if (mult != 1)
+        end++;
+    if (*end != '\0' || v > max / mult)
+        return -1;
+    v *= mult;
+    if (v < min || v > max)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+enum {
+    OPT_MAX_CONNS = 256,
+    OPT_MAX_HEADER_BYTES,
+    OPT_MAX_BODY_BYTES,
+    OPT_HEADER_TIMEOUT,
+    OPT_KEEPALIVE_TIMEOUT,
+    OPT_DRAIN_TIMEOUT,
+    OPT_LOG_LEVEL
+};
+
+/* Returns 0 to run, 1 to exit successfully (--help), 2 for a usage error. */
+static int parse_args(int argc, char **argv, ez_config *cfg)
+{
+    static const struct option opts[] = {
+        { "bind", required_argument, NULL, 'b' },
+        { "port", required_argument, NULL, 'p' },
+        { "workers", required_argument, NULL, 'w' },
+        { "user", required_argument, NULL, 'u' },
+        { "max-conns", required_argument, NULL, OPT_MAX_CONNS },
+        { "max-header-bytes", required_argument, NULL, OPT_MAX_HEADER_BYTES },
+        { "max-body-bytes", required_argument, NULL, OPT_MAX_BODY_BYTES },
+        { "header-timeout", required_argument, NULL, OPT_HEADER_TIMEOUT },
+        { "keepalive-timeout", required_argument, NULL, OPT_KEEPALIVE_TIMEOUT },
+        { "drain-timeout", required_argument, NULL, OPT_DRAIN_TIMEOUT },
+        { "log-level", required_argument, NULL, OPT_LOG_LEVEL },
+        { "quiet", no_argument, NULL, 'q' },
+        { "help", no_argument, NULL, 'h' },
+        { NULL, 0, NULL, 0 },
+    };
+    const char *prog = argc > 0 ? argv[0] : "ezweb";
+    int opt;
+    unsigned long long v;
+    while ((opt = getopt_long(argc, argv, "b:p:w:u:qh", opts, NULL)) != -1) {
+        switch (opt) {
+        case 'b': cfg->bind = optarg; break;
+        case 'p':
+            if (parse_number(optarg, 0, 65535, &v) != 0)
+                goto bad;
+            cfg->port = optarg;
+            break;
+        case 'w':
+            if (parse_number(optarg, 1, MAX_WORKERS, &v) != 0)
+                goto bad;
+            cfg->workers = (unsigned)v;
+            break;
+        case 'u': cfg->user = optarg; break;
+        case OPT_MAX_CONNS:
+            if (parse_number(optarg, 1, 65536, &v) != 0)
+                goto bad;
+            cfg->max_conns = (unsigned)v;
+            break;
+        case OPT_MAX_HEADER_BYTES:
+            if (parse_number(optarg, 1024, 1024 * 1024, &v) != 0)
+                goto bad;
+            cfg->limits.max_header_bytes = (size_t)v;
+            break;
+        case OPT_MAX_BODY_BYTES:
+            if (parse_number(optarg, 0, 1024ull * 1024 * 1024, &v) != 0)
+                goto bad;
+            cfg->limits.max_body_bytes = (size_t)v;
+            break;
+        case OPT_HEADER_TIMEOUT:
+            if (parse_number(optarg, 100, 600000, &v) != 0)
+                goto bad;
+            cfg->header_timeout_ms = (unsigned)v;
+            break;
+        case OPT_KEEPALIVE_TIMEOUT:
+            if (parse_number(optarg, 100, 600000, &v) != 0)
+                goto bad;
+            cfg->keepalive_timeout_ms = (unsigned)v;
+            break;
+        case OPT_DRAIN_TIMEOUT:
+            if (parse_number(optarg, 100, 600000, &v) != 0)
+                goto bad;
+            cfg->drain_timeout_ms = (unsigned)v;
+            break;
+        case OPT_LOG_LEVEL:
+            if (strcmp(optarg, "error") == 0)
+                ez_log_level = EZ_LOG_ERROR;
+            else if (strcmp(optarg, "warn") == 0)
+                ez_log_level = EZ_LOG_WARN;
+            else if (strcmp(optarg, "info") == 0)
+                ez_log_level = EZ_LOG_INFO;
+            else if (strcmp(optarg, "debug") == 0)
+                ez_log_level = EZ_LOG_DEBUG;
+            else
+                goto bad;
+            break;
+        case 'q': cfg->access_log = false; break;
+        case 'h': usage(stdout, prog); return 1;
+        default: usage(stderr, prog); return 2;
+        }
+    }
+    if (optind < argc) {
+        fprintf(stderr, "%s: unexpected argument '%s'\n", prog, argv[optind]);
+        return 2;
+    }
+    return 0;
+bad:
+    fprintf(stderr, "%s: bad value '%s' for an option (see --help)\n", prog, optarg);
+    return 2;
+}
+
+/* ---- Socket and privileges ---- */
+
+static int open_listener(const ez_config *cfg)
+{
+    struct addrinfo hints = { 0 };
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+    struct addrinfo *res;
+    int rc = getaddrinfo(cfg->bind, cfg->port, &hints, &res);
+    if (rc != 0) {
+        ez_log(EZ_LOG_ERROR, "can't resolve %s:%s: %s", cfg->bind, cfg->port, gai_strerror(rc));
+        return -1;
+    }
+    int fd = -1, last_errno = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) {
+            last_errno = errno;
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 1024) == 0)
+            break;
+        last_errno = errno;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        ez_log(EZ_LOG_ERROR, "can't listen on %s:%s: %s", cfg->bind, cfg->port, strerror(last_errno));
+        return -1;
+    }
+
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    char host[NI_MAXHOST], serv[NI_MAXSERV];
+    if (getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 &&
+        getnameinfo((struct sockaddr *)&ss, sl, host, sizeof host, serv, sizeof serv,
+                    NI_NUMERICHOST | NI_NUMERICSERV) == 0)
+        ez_log(EZ_LOG_INFO, "listening on %s port %s", host, serv);
+    return fd;
+}
+
+static int drop_privileges(const char *user)
+{
+    struct passwd *pw = getpwnam(user);
+    if (!pw) {
+        ez_log(EZ_LOG_ERROR, "no such user: %s", user);
+        return -1;
+    }
+    if (setgroups(0, NULL) != 0 || setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
+        ez_log(EZ_LOG_ERROR, "can't switch to user %s: %s", user, strerror(errno));
+        return -1;
+    }
+    if (pw->pw_uid != 0 && setuid(0) == 0) {
+        ez_log(EZ_LOG_ERROR, "still able to regain root after switching to %s", user);
+        return -1;
+    }
+    ez_log(EZ_LOG_INFO, "running as %s", user);
+    return 0;
+}
+
+/* ---- Workers ---- */
+
+typedef struct slot {
+    pid_t pid;
+    uint64_t started_ms;
+    uint64_t respawn_at;
+} slot;
+
+static void noop_handler(int sig)
+{
+    (void)sig;
+}
+
+static pid_t spawn_worker(const ez_config *cfg, const ez_app *app, int lfd, unsigned idx)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        ez_log(EZ_LOG_ERROR, "fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        /* The terminal's Ctrl+C and SIGHUP are for the master; SIGTERM is read via signalfd. */
+        signal(SIGINT, SIG_IGN);
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGCHLD, SIG_DFL);
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTERM);
+        sigprocmask(SIG_SETMASK, &mask, NULL);
+        _exit(ez_worker_run(cfg, app, lfd, idx));
+    }
+    return pid;
+}
+
+static void describe_exit(int status, char *out, size_t n)
+{
+    if (WIFSIGNALED(status))
+        snprintf(out, n, "killed by signal %d (%s)", WTERMSIG(status), strsignal(WTERMSIG(status)));
+    else
+        snprintf(out, n, "exited with status %d", WEXITSTATUS(status));
+}
+
+int ez_main(int argc, char **argv, ez_setup_fn setup)
+{
+    ez_config cfg;
+    config_defaults(&cfg);
+    int rc = parse_args(argc, argv, &cfg);
+    if (rc != 0)
+        return rc == 1 ? 0 : rc;
+
+    signal(SIGPIPE, SIG_IGN);
+    ez_app app;
+    memset(&app, 0, sizeof app);
+    ez_router_init(&app.router);
+    if (setup && setup(&app) != 0) {
+        ez_log(EZ_LOG_ERROR, "application setup failed");
+        ez_app_free(&app);
+        return 1;
+    }
+
+    int lfd = open_listener(&cfg);
+    if (lfd < 0) {
+        ez_app_free(&app);
+        return 1;
+    }
+    if (geteuid() == 0) {
+        if (cfg.user) {
+            if (drop_privileges(cfg.user) != 0) {
+                close(lfd);
+                ez_app_free(&app);
+                return 1;
+            }
+        } else {
+            ez_log(EZ_LOG_WARN, "running as root; use --user to switch to an unprivileged account");
+        }
+    } else if (cfg.user) {
+        ez_log(EZ_LOG_ERROR, "--user needs the server to be started as root");
+        close(lfd);
+        ez_app_free(&app);
+        return 1;
+    }
+
+    /* Signals are handled synchronously with sigtimedwait(). */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = noop_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGCHLD, &sa, NULL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGHUP);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+
+    ez_master_pid = getpid();
+    slot slots[MAX_WORKERS];
+    memset(slots, 0, sizeof slots);
+    pid_t retiring[MAX_RETIRING];
+    size_t nretiring = 0;
+
+    uint64_t now = ez_now_ms();
+    for (unsigned i = 0; i < cfg.workers; i++) {
+        slots[i].pid = spawn_worker(&cfg, &app, lfd, i);
+        slots[i].started_ms = now;
+        if (slots[i].pid < 0)
+            slots[i].pid = 0;
+    }
+    ez_log(EZ_LOG_INFO, "started %u worker(s)", cfg.workers);
+
+    bool stopping = false;
+    uint64_t kill_at = 0;
+    for (;;) {
+        struct timespec ts = { 0, 200 * 1000000L };
+        siginfo_t si;
+        int sig = sigtimedwait(&set, &si, &ts);
+        now = ez_now_ms();
+
+        if ((sig == SIGTERM || sig == SIGINT) && !stopping) {
+            stopping = true;
+            kill_at = now + cfg.drain_timeout_ms + 2000;
+            ez_log(EZ_LOG_INFO, "stopping");
+            for (unsigned i = 0; i < cfg.workers; i++)
+                if (slots[i].pid > 0)
+                    kill(slots[i].pid, SIGTERM);
+            for (size_t i = 0; i < nretiring; i++)
+                kill(retiring[i], SIGTERM);
+        } else if (sig == SIGHUP && !stopping) {
+            ez_log(EZ_LOG_INFO, "restarting workers");
+            for (unsigned i = 0; i < cfg.workers; i++) {
+                pid_t fresh = spawn_worker(&cfg, &app, lfd, i);
+                if (fresh <= 0)
+                    continue;
+                pid_t old = slots[i].pid;
+                slots[i].pid = fresh;
+                slots[i].started_ms = now;
+                if (old > 0) {
+                    kill(old, SIGTERM);
+                    if (nretiring < MAX_RETIRING)
+                        retiring[nretiring++] = old;
+                }
+            }
+        }
+
+        pid_t pid;
+        int status;
+        while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+            bool was_retiring = false;
+            for (size_t i = 0; i < nretiring; i++) {
+                if (retiring[i] == pid) {
+                    retiring[i] = retiring[--nretiring];
+                    was_retiring = true;
+                    break;
+                }
+            }
+            if (was_retiring)
+                continue;
+            for (unsigned i = 0; i < cfg.workers; i++) {
+                if (slots[i].pid != pid)
+                    continue;
+                slots[i].pid = 0;
+                if (!stopping) {
+                    char why[96];
+                    describe_exit(status, why, sizeof why);
+                    ez_log(EZ_LOG_WARN, "worker %u (pid %d) %s; restarting it", i, (int)pid, why);
+                    bool crash_loop = now - slots[i].started_ms < RESPAWN_MS;
+                    slots[i].respawn_at = crash_loop ? now + RESPAWN_MS : now;
+                }
+                break;
+            }
+        }
+
+        if (!stopping) {
+            for (unsigned i = 0; i < cfg.workers; i++) {
+                if (slots[i].pid == 0 && now >= slots[i].respawn_at) {
+                    pid_t fresh = spawn_worker(&cfg, &app, lfd, i);
+                    if (fresh > 0) {
+                        slots[i].pid = fresh;
+                        slots[i].started_ms = now;
+                    } else {
+                        slots[i].respawn_at = now + RESPAWN_MS;
+                    }
+                }
+            }
+            continue;
+        }
+
+        bool any = nretiring > 0;
+        for (unsigned i = 0; i < cfg.workers && !any; i++)
+            any = slots[i].pid > 0;
+        if (!any)
+            break;
+        if (now >= kill_at) {
+            ez_log(EZ_LOG_WARN, "workers didn't stop in time; killing them");
+            for (unsigned i = 0; i < cfg.workers; i++)
+                if (slots[i].pid > 0)
+                    kill(slots[i].pid, SIGKILL);
+            for (size_t i = 0; i < nretiring; i++)
+                kill(retiring[i], SIGKILL);
+            kill_at = now + 1000;
+        }
+    }
+
+    close(lfd);
+    ez_app_free(&app);
+    ez_log(EZ_LOG_INFO, "stopped");
+    return 0;
+}

@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary
+
+# Raw HTTP requests: their CRLF line endings must survive
+fuzz/corpus/** binary

@@ -1,0 +1,68 @@
+@page "/lifecycle"
+@layout layout
+<h2 id="processes">The master and the workers</h2>
+<p>An ezweb server is one master process and one worker process per CPU core.</p>
+<ol class="flow">
+  <li><b>Options</b><span>The master reads the command line.</span></li>
+  <li><b>Setup</b><span>Your <code>setup</code> function registers routes, middleware, pages and static directories.</span></li>
+  <li><b>Listen</b><span>The master opens the listening socket, then switches to <code>--user</code> if one was given.</span></li>
+  <li><b>Fork</b><span>One worker per core, each with its own copy of everything setup created.</span></li>
+  <li><b>Supervise</b><span>The master watches the workers and handles signals. It never serves a request itself.</span></li>
+</ol>
+<p>Because <code>setup</code> runs in the master before the workers exist and before root is dropped:</p>
+<ul>
+  <li>it can open files or read keys that only root can read;</li>
+  <li>whatever it allocates is copied into every worker, so read-only tables built there cost nothing per request;</li>
+  <li>a change a worker makes to a global variable later is seen only by that worker. Keep shared state in the database, not in globals.</li>
+</ul>
+<p>All workers wait on the same listening socket. A new connection wakes exactly one of them (<code>EPOLLEXCLUSIVE</code>), and that worker keeps the connection until it closes.</p>
+
+<h2 id="signals">Signals</h2>
+<table>
+  <thead><tr><th>Event</th><th>What happens</th></tr></thead>
+  <tbody>
+    <tr><td><code>SIGHUP</code> to the master</td><td><strong>Rolling restart.</strong> New workers start, and the old ones stop accepting connections, finish the requests they have, and exit. No request is dropped. The new workers are forked from the running master, so they run the same program with the same setup: a rolling restart gives you fresh processes, not new code. To run a new build, restart the server (see <a href="/deploy#upgrade">Deployment</a>).</td></tr>
+    <tr><td><code>SIGTERM</code> or <code>SIGINT</code> (Ctrl+C)</td><td><strong>Graceful stop.</strong> Workers stop accepting, finish what they are doing, and exit. Any still running two seconds after <code>--drain-timeout</code> (10 s by default) are killed.</td></tr>
+    <tr><td>A worker crashes</td><td>The master logs how it died and starts a replacement straight away. If the worker had been running for less than a second, it waits a second first, so a worker that crashes on start-up can't spin the CPU.</td></tr>
+    <tr><td>The master dies</td><td>The kernel sends the workers <code>SIGTERM</code> (<code>PR_SET_PDEATHSIG</code>), so no orphaned workers are left serving.</td></tr>
+  </tbody>
+</table>
+<p>A crash in one worker only loses the requests that worker was handling at that moment. The others carry on.</p>
+
+<h2 id="request">The life of a request</h2>
+<ol class="flow">
+  <li><b>Read</b><span>Bytes arrive on the connection. Timeouts guard each stage: headers, body, idle keep-alive, and writing the response.</span></li>
+  <li><b>Parse</b><span>llhttp parses the request. Anything malformed, too large or ambiguous is answered with 400, 413 or 431 and the connection is closed. Middleware doesn't see these.</span></li>
+  <li><b>Route</b><span>The path is matched against the routes in registration order. See <a href="/routing">Routing</a>.</span></li>
+  <li><b>Middleware</b><span>Each middleware runs in the order it was added, and calls the next. See <a href="/middleware">Middleware</a>.</span></li>
+  <li><b>Handler</b><span>The route's handler, or a page, builds the response. No route gives 404; a route for another method gives 405.</span></li>
+  <li><b>Errors</b><span>A handler that fails gives 500. For any error status, the status page renders the body. See <a href="/responses#errors">Error pages</a>.</span></li>
+  <li><b>Write</b><span>The status line and headers are added, then the body is written; files go straight from disk with <code>sendfile</code>.</span></li>
+  <li><b>Log and reset</b><span>One access-log line, then all of the request's memory is released at once.</span></li>
+</ol>
+<p>On a keep-alive connection the next request starts at <em>Parse</em>. Pipelined requests are answered in order. A connection is closed after 1,000 requests so long-lived clients are spread across workers over time.</p>
+
+<h2 id="memory">Memory</h2>
+<p>Every request has its own memory area (an <em>arena</em>), 1 MiB by default. The request's headers, parameters, decoded values and anything from <code>ez_req_alloc()</code> live there. When the response has been built, the whole area is released in one step. This means:</p>
+<ul>
+  <li>you never call <code>free()</code> on anything the framework gives you;</li>
+  <li>a pointer into a request must not be kept after the handler returns, for example in a global;</li>
+  <li><code>ez_req_alloc()</code> returns <code>NULL</code> once the limit is reached; treat that as a failure and return -1.</li>
+</ul>
+<p>The response body has its own limit, 16 MiB. A body writer that would pass it returns -1, and the server sends 500.</p>
+
+<h2 id="blocking">Don't block</h2>
+<p>A worker serves all of its connections from one thread. While a handler runs, nothing else on that worker moves. Handlers and pages should only compute and write. In particular, avoid:</p>
+<ul>
+  <li><code>sleep()</code>, waiting on locks held by other processes, or busy loops;</li>
+  <li>network calls to other services (milestone 3 adds asynchronous database access; other outgoing calls will follow the same pattern);</li>
+  <li>reading large files with <code>read()</code>: serve them with <code>ez_static</code> instead, which uses <code>sendfile</code> without blocking the loop.</li>
+</ul>
+
+<h2 id="log">The log</h2>
+<p>Everything goes to standard error, one line per event, timestamped in UTC. The second column is who wrote it: <code>master</code>, or <code>w0</code>, <code>w1</code>… for the workers.</p>
+<pre><code>2026-12-04T04:07:27.218Z master info  listening on 127.0.0.1 port 8080
+2026-12-04T04:07:27.219Z w0     info  started (pid 468)
+2026-12-04T04:07:27.219Z master info  started 2 worker(s)
+2026-12-04T04:07:31.840Z w1     info  127.0.0.1:51874 "GET /hello/world" 200 33 0.06ms</code></pre>
+<p>An access line has the client address, the method and target (control characters and quotes replaced with <code>?</code>), the status, the body size in bytes and the time taken. <code>-q</code> turns access lines off; <code>--log-level</code> sets how much else is logged.</p>

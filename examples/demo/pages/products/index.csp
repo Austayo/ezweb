@@ -1,0 +1,63 @@
+@page "/products"
+@layout layout
+@include "store.h"
+@include "web.h"
+@{
+    ez_view_set(view, "title", "Products");
+    ez_str q = EZ_LIT(""), category = EZ_LIT(""), sort = EZ_LIT(""), page_text = EZ_LIT("");
+    ez_req_query(req, "q", &q);
+    ez_req_query(req, "category", &category);
+    ez_req_query(req, "sort", &sort);
+    long page = 1;
+    if (ez_req_query(req, "page", &page_text) && !demo_parse_uint(page_text, 1000, &page))
+        page = 1;
+
+    /* Filter, then sort, an array of pointers taken from request memory. */
+    const product **found = ez_req_alloc(req, store_nproducts * sizeof *found);
+    if (!found)
+        return -1;
+    size_t n = 0;
+    for (size_t i = 0; i < store_nproducts; i++)
+        if (store_matches(&store_products[i], q, category))
+            found[n++] = &store_products[i];
+    store_sort(found, n, sort);
+
+    enum { PER_PAGE = 6 };
+    long pages = n == 0 ? 1 : (long)((n + PER_PAGE - 1) / PER_PAGE);
+    if (page < 1 || page > pages)
+        page = 1;
+    size_t first = (size_t)(page - 1) * PER_PAGE;
+    size_t last = first + PER_PAGE < n ? first + PER_PAGE : n;
+}
+<h1>Products</h1>
+<form class="filters" action="/products" method="get" role="search">
+  <label>Search <input type="search" name="q" value="@q"></label>
+  <label>Category
+    <select name="category">
+      <option value="">All</option>
+      @for (size_t i = 0; i < store_ncategories; i++) {
+      <option value="@store_categories[i]"@raw(ez_str_ieq(category, store_categories[i]) ? " selected" : "")>@store_categories[i]</option>
+      }
+    </select>
+  </label>
+  <label>Sort
+    <select name="sort">
+      <option value="">Name</option>
+      <option value="price"@raw(ez_str_eq(sort, "price") ? " selected" : "")>Price, low to high</option>
+      <option value="price-desc"@raw(ez_str_eq(sort, "price-desc") ? " selected" : "")>Price, high to low</option>
+    </select>
+  </label>
+  <button class="button">Show</button>
+</form>
+
+<p class="count">@n @(n == 1 ? "product" : "products")@if (q.len) { matching “@q”}@if (category.len) { in @category}</p>
+@if (n == 0) {
+<p class="empty">Nothing matched. Try fewer words, or <a href="/products">see everything</a>.</p>
+} else {
+<div class="cards">
+@for (size_t i = first; i < last; i++) {
+@partial(parts/product_card, found[i])
+}
+</div>
+@partial(parts/pager, q, category, sort, page, pages)
+}

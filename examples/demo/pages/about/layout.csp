@@ -1,0 +1,13 @@
+@* A layout inside the site layout: the About pages share this side menu. *@
+@layout layout
+<div class="with-side">
+  <nav class="side" aria-label="About this demo">
+    <p class="side-title">About this demo</p>
+    @partial(parts/navlink, "/about/features", "Feature map")
+    @partial(parts/navlink, "/about/request", "Request inspector")
+    @partial(parts/navlink, "/about/errors", "Error pages")
+  </nav>
+  <div class="side-body">
+@render_body()
+  </div>
+</div>

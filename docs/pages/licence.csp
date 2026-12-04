@@ -1,0 +1,24 @@
+@page "/licence"
+@layout layout
+<div class="callout"><strong>The licence file is what counts</strong><p>This page is a plain-language summary. The terms that apply are in the <code>LICENSE</code> file at the top of the repository. If they ever seem to disagree, the <code>LICENSE</code> file wins.</p></div>
+
+<h2 id="terms">The terms</h2>
+<p>ezweb is licensed under the <strong>Apache License, Version 2.0</strong>, with the <strong>Commons Clause License Condition v1.0</strong> added. Copyright 2026 Aidan Heaslip.</p>
+<p>Because of the Commons Clause, ezweb is <strong>source-available</strong> rather than open source: you can read, use and change all of it, but one right that open-source licences include, selling it, is held back.</p>
+
+<h2 id="may">What you may do</h2>
+<p>Everything the Apache License allows, which includes:</p>
+<ul>
+  <li>use ezweb, for any purpose;</li>
+  <li>read, copy and change its source;</li>
+  <li>share copies, changed or not, as long as they carry the <code>LICENSE</code> and <code>NOTICE</code> files and say which files you changed.</li>
+</ul>
+<p>The Apache License also grants a licence to any patents its contributors hold that ezweb uses, and gives no warranty.</p>
+
+<h2 id="may-not">What you may not do</h2>
+<p>The Commons Clause takes away the right to <strong>sell</strong> ezweb. In the clause's words, selling means providing to others, for a fee or other consideration, “a product or service whose value derives, entirely or substantially, from the functionality of the Software”. Its examples of fees include fees for hosting, consulting and support related to ezweb.</p>
+<p>Anyone who shares ezweb must pass the Commons Clause on with the Apache License, so the condition stays attached to every copy.</p>
+<p>If you aren't sure whether something you plan counts as selling, ask by opening an issue on the GitHub repository before relying on it.</p>
+
+<h2 id="others">Other people's code</h2>
+<p>ezweb uses one library, <strong>llhttp</strong> (MIT licence), the HTTP parser from Node.js. It isn't included in this repository: the build finds the copy installed on your system. Its own licence applies to it.</p>

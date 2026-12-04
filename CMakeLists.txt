@@ -1,0 +1,119 @@
+cmake_minimum_required(VERSION 3.25)
+project(ezweb VERSION 0.2.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(EZ_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(EZ_FUZZ "Build the libFuzzer targets only (needs clang)" OFF)
+option(EZ_WERROR "Treat warnings as errors" ON)
+
+include(CheckPIESupported)
+check_pie_supported()
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LLHTTP REQUIRED IMPORTED_TARGET libllhttp)
+
+# Warnings and hardening shared by every target.
+add_library(ez_flags INTERFACE)
+target_compile_definitions(ez_flags INTERFACE _GNU_SOURCE _FILE_OFFSET_BITS=64)
+target_compile_options(ez_flags INTERFACE
+  -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes
+  -Wvla -Wimplicit-fallthrough -Wundef -Wpointer-arith -Wwrite-strings
+  -fstack-protector-strong -fstack-clash-protection)
+if(EZ_WERROR)
+  target_compile_options(ez_flags INTERFACE -Werror)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  target_compile_options(ez_flags INTERFACE -fcf-protection=full)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+  # Pointer authentication / BTI. The Cortex-A72 runs these as no-ops; newer cores enforce them.
+  target_compile_options(ez_flags INTERFACE -mbranch-protection=standard)
+endif()
+# _FORTIFY_SOURCE needs optimisation and fights with the sanitizers, so it's for optimised builds only.
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT EZ_SANITIZE AND NOT EZ_FUZZ)
+  target_compile_options(ez_flags INTERFACE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
+endif()
+target_link_options(ez_flags INTERFACE -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+if(EZ_SANITIZE)
+  target_compile_options(ez_flags INTERFACE
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  target_link_options(ez_flags INTERFACE -fsanitize=address,undefined)
+endif()
+if(EZ_FUZZ)
+  target_compile_options(ez_flags INTERFACE
+    -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  target_link_options(ez_flags INTERFACE -fsanitize=address,undefined)
+endif()
+
+add_library(ez STATIC
+  src/arena.c
+  src/buf.c
+  src/util.c
+  src/http_parser.c
+  src/request.c
+  src/response.c
+  src/router.c
+  src/static.c
+  src/view.c
+  src/pipeline.c
+  src/worker.c
+  src/master.c)
+target_include_directories(ez PUBLIC include PRIVATE src)
+target_link_libraries(ez PUBLIC PkgConfig::LLHTTP PRIVATE ez_flags)
+
+if(EZ_FUZZ)
+  add_executable(fuzz_http fuzz/fuzz_http.c)
+  target_include_directories(fuzz_http PRIVATE src)
+  target_link_libraries(fuzz_http PRIVATE ez ez_flags)
+  target_link_options(fuzz_http PRIVATE -fsanitize=fuzzer)
+  return()
+endif()
+
+# The page compiler. It runs at build time, so a cross build needs a native copy (EZ_CSPC).
+set(EZ_CSPC "" CACHE FILEPATH "An ez_cspc built for the build machine, for cross-compiling")
+if(NOT EZ_CSPC)
+  add_executable(ez_cspc tools/ez_cspc.c)
+  target_link_libraries(ez_cspc PRIVATE ez_flags)
+endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EzPages.cmake)
+
+# Examples and tests are only built when ezweb is the top-level project, not when an app pulls
+# it in with add_subdirectory().
+option(EZ_BUILD_EXAMPLES "Build the example apps" ${PROJECT_IS_TOP_LEVEL})
+if(EZ_BUILD_EXAMPLES)
+  add_executable(hello examples/hello/hello.c)
+  target_link_libraries(hello PRIVATE ez ez_flags)
+endif()
+
+if(PROJECT_IS_TOP_LEVEL)
+  include(CTest)
+endif()
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
+  add_executable(ez_unit tests/unit.c)
+  target_include_directories(ez_unit PRIVATE src)
+  target_link_libraries(ez_unit PRIVATE ez ez_flags)
+  add_test(NAME unit COMMAND ez_unit)
+
+  set(test_pages tests/pages/layout.csp tests/pages/hello.csp tests/pages/list.csp
+                 tests/pages/item.csp tests/pages/error.csp tests/pages/form.csp
+                 tests/pages/parts/badge.csp tests/pages/admin.csp tests/pages/admin_home.csp)
+  add_executable(ez_pages_test tests/pages_test.c)
+  target_include_directories(ez_pages_test PRIVATE src)
+  target_link_libraries(ez_pages_test PRIVATE ez ez_flags)
+  ez_add_pages(ez_pages_test BASE tests/pages REGISTER test_pages_register PAGES ${test_pages})
+  if(EZ_CSPC)
+    add_test(NAME pages COMMAND ez_pages_test ${EZ_CSPC})
+  else()
+    add_test(NAME pages COMMAND ez_pages_test $<TARGET_FILE:ez_cspc>)
+  endif()
+
+  add_executable(ez_itest tests/itest.c)
+  target_link_libraries(ez_itest PRIVATE ez_flags)
+  add_test(NAME integration
+           COMMAND ez_itest $<TARGET_FILE:hello>)
+  set_tests_properties(integration PROPERTIES TIMEOUT 120)
+endif()

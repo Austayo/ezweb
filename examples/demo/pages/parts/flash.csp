@@ -1,0 +1,6 @@
+@* The one-time message left by the previous response (see demo_preferences in src/web.c). *@
+@include "web.h"
+@{ const char *msg = demo_flash(req); }
+@if (msg) {
+<p class="flash" role="status">@msg</p>
+}

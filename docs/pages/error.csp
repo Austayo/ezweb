@@ -1,0 +1,17 @@
+@* Rendered for every error response: 404, 405, 500 and anything sent with ez_res_error(). *@
+@status_page
+@layout layout
+@{
+    int status = ez_res_get_status(res);
+    ez_view_set(view, "title", status == 404 ? "Page not found" : "Something went wrong");
+}
+@if (status == 404) {
+<p>There's no page at <code>@ez_req_path(req)</code>. It may have moved while the documentation is being written.</p>
+<form class="search-big" action="/search" method="get" role="search">
+  <input type="search" name="q" aria-label="Search the docs" placeholder="Search the docs">
+  <button>Search</button>
+</form>
+} else {
+<p>The server answered with status @status. Try again, or start from the <a href="/">home page</a>.</p>
+}
+<p><a href="/">Back to the home page</a></p>

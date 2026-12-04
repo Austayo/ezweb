@@ -1,0 +1,62 @@
+@page "/static"
+@layout layout
+<h2 id="mount">Serving a directory</h2>
+<pre><code><span class="k">int</span> ez_static(ez_app *app, <span class="k">const char</span> *url_prefix, <span class="k">const char</span> *dir);
+
+ez_static(app, "/static", "www");     <span class="c">/* /static/site.css  →  www/site.css */</span></code></pre>
+<ul>
+  <li>Call it in <code>setup</code>. The directory is opened straight away, so a relative path is relative to the directory the server was started in, and a directory that doesn't exist stops the server from starting with a clear log line.</li>
+  <li>It registers an ordinary GET route, <code>/static/*path</code>, so it follows the <a href="/routing#order">registration order</a> rule like any route, answers HEAD, and runs through middleware. A prefix of <code>"/"</code> serves the directory at the root of the site; register it last, because it matches everything.</li>
+  <li>Up to 16 directories can be mounted.</li>
+</ul>
+
+<h2 id="what">What a request gets</h2>
+<table>
+  <thead><tr><th>Request</th><th>Answer</th></tr></thead>
+  <tbody>
+    <tr><td>A file</td><td>200, with the file's type, an <code>ETag</code> and <code>Cache-Control: no-cache</code></td></tr>
+    <tr><td>The same file again, unchanged</td><td>304 Not Modified, with no body (the browser sent the <code>ETag</code> back in <code>If-None-Match</code>)</td></tr>
+    <tr><td>A directory, with a trailing slash</td><td>Its <code>index.html</code>, or 404 if there isn't one. There are no directory listings.</td></tr>
+    <tr><td>A directory without the slash, including the prefix itself (<code>/static</code>)</td><td>301 to the same address with the slash, so relative links in its <code>index.html</code> work</td></tr>
+    <tr><td>Anything refused (see below), missing, or not a regular file</td><td>404, through the status page</td></tr>
+  </tbody>
+</table>
+<p>Files are sent straight from disk to the network with <code>sendfile</code>, without passing through the response buffer, so large downloads cost no memory and don't count against the 16 MiB response limit. A slow client only ties up its own connection.</p>
+
+<h2 id="caching">Caching</h2>
+<p>The <code>ETag</code> is made from the file's size and modification time. With <code>Cache-Control: no-cache</code>, a browser may keep a copy but checks with the server before each use, which costs a small 304 round trip and means a changed file is seen at once. Files are opened on every request, so replacing a file in the directory takes effect immediately, without a restart.</p>
+<div class="callout warn"><strong>Replace files, not the directory</strong><p>The directory itself is opened once, when the server starts. If a deployment swaps in a new directory (renaming it, or repointing a symlink), the server keeps serving the old one until it is fully restarted; a <code>SIGHUP</code> rolling restart isn't enough, because the new workers inherit the same open directory. Copy new files into place instead, or restart.</p></div>
+<p>Not supported yet: range requests (resuming downloads, seeking in video), compression, and long-lived caching for file names that carry a content hash.</p>
+
+<h2 id="types">Content types</h2>
+<p>The type comes from the file extension, ignoring case:</p>
+<table>
+  <thead><tr><th>Extensions</th><th>Content-Type</th></tr></thead>
+  <tbody>
+    <tr><td>html, htm</td><td><code>text/html; charset=utf-8</code></td></tr>
+    <tr><td>css</td><td><code>text/css; charset=utf-8</code></td></tr>
+    <tr><td>js, mjs</td><td><code>text/javascript; charset=utf-8</code></td></tr>
+    <tr><td>json, map</td><td><code>application/json</code></td></tr>
+    <tr><td>txt, csv</td><td><code>text/plain; charset=utf-8</code>, <code>text/csv; charset=utf-8</code></td></tr>
+    <tr><td>xml</td><td><code>application/xml</code></td></tr>
+    <tr><td>svg, png, jpg, jpeg, gif, webp, ico</td><td><code>image/svg+xml</code>, <code>image/png</code>, <code>image/jpeg</code>, <code>image/gif</code>, <code>image/webp</code>, <code>image/x-icon</code></td></tr>
+    <tr><td>woff, woff2</td><td><code>font/woff</code>, <code>font/woff2</code></td></tr>
+    <tr><td>pdf</td><td><code>application/pdf</code></td></tr>
+    <tr><td>wasm</td><td><code>application/wasm</code></td></tr>
+    <tr><td>anything else</td><td><code>application/octet-stream</code> (the browser downloads it)</td></tr>
+  </tbody>
+</table>
+<p>With <code>X-Content-Type-Options: nosniff</code> on every response, browsers trust these types rather than guessing, so an uploaded file can't be passed off as a script.</p>
+
+<h2 id="safety">What can't be reached</h2>
+<p>A static directory is the classic way for a web server to leak files it shouldn't. ezweb checks at two levels.</p>
+<p><strong>The path.</strong> Each segment of the path is percent-decoded, then refused if:</p>
+<ul>
+  <li>it starts with a dot: <code>.</code>, <code>..</code>, and hidden files such as <code>.env</code> or <code>.git</code>;</li>
+  <li>it contains <code>/</code>, <code>\</code> or a NUL byte once decoded (<code>%2F</code>, <code>%5C</code>, <code>%00</code>);</li>
+  <li>it is empty anywhere but at the end (<code>//</code>).</li>
+</ul>
+<p><strong>The kernel.</strong> The file is then opened with <code>openat2()</code> and <code>RESOLVE_BENEATH</code>, which makes the kernel itself refuse any path, including one through a symlink, that would end up outside the directory. FIFOs and device files are refused too, so they can't block a worker.</p>
+<p>The integration tests try twelve ways of escaping the directory, among them encoded dots, encoded slashes, backslashes, NUL bytes and symlinks pointing outside, and the fuzzer checks that no accepted path contains <code>..</code> or a dotfile.</p>
+<div class="callout"><strong>Kernels older than 5.6</strong><p><code>openat2()</code> arrived in Linux 5.6. On older kernels ezweb falls back to <code>openat()</code> with <code>O_NOFOLLOW</code>. The path checks still rule out <code>..</code>, but a symlink to a directory inside the static directory could then lead outside it. On such systems, don't put symlinks in static directories.</p></div>
+<p>Don't keep anything in a static directory that shouldn't be public: no configuration, backups or source files. The dotfile rule is a safety net, not a filing system.</p>

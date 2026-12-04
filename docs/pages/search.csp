@@ -1,0 +1,28 @@
+@page "/search"
+@layout layout
+@include "site.h"
+@{
+    ez_str q = EZ_LIT("");
+    ez_req_query(req, "q", &q);
+    ez_view_set(view, "title", "Search");
+    size_t hits = 0;
+}
+<form class="search-big" action="/search" method="get" role="search">
+  <input type="search" name="q" value="@q" aria-label="Search terms" autofocus>
+  <button>Search</button>
+</form>
+@if (q.len) {
+<ul class="results">
+@for (size_t i = 0; i < site_npages; i++) {
+@if (site_matches(&site_pages[i], q)) {
+@{ hits++; }
+  <li><a href="@site_pages[i].path">@site_pages[i].title</a><span class="crumb">@site_pages[i].section</span><br>@site_pages[i].summary</li>
+}
+}
+</ul>
+@if (hits == 0) {
+<p>Nothing matched <strong>@q</strong>. Search looks at page titles, summaries and keywords, and every word has to match, so try fewer or shorter words.</p>
+}
+} else {
+<p>Type a word or two: a part number, a feature, or an ezweb function name.</p>
+}

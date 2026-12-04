@@ -1,0 +1,70 @@
+@page "/requests"
+@layout layout
+<p>Every handler, middleware and page gets an <code>ez_req *req</code>. The functions on this page read from it. Strings come back as <code>ez_str</code>, a pointer and a length that is <strong>not NUL-terminated</strong>, valid until the request ends. Nothing needs freeing.</p>
+
+<h2 id="strings">Working with ez_str</h2>
+<pre><code><span class="k">typedef struct</span> ez_str { <span class="k">const char</span> *ptr; size_t len; } ez_str;
+
+ez_str a = EZ_LIT("literal");        <span class="c">/* an ez_str for a string literal */</span>
+<span class="k">if</span> (ez_str_eq(a, "literal")) ...     <span class="c">/* exact comparison with a C string */</span>
+<span class="k">if</span> (ez_str_ieq(a, "LITERAL")) ...    <span class="c">/* ignoring ASCII case */</span>
+printf("%.*s\n", (<span class="k">int</span>)a.len, a.ptr);  <span class="c">/* printing one */</span></code></pre>
+<p>In a page, <code>@@a</code> writes an <code>ez_str</code> escaped, just like a C string. To pass one to a function that needs a NUL-terminated string, copy it:</p>
+<pre><code><span class="k">char</span> *copy = ez_req_alloc(req, s.len + 1);
+<span class="k">if</span> (!copy)
+    <span class="k">return</span> -1;
+memcpy(copy, s.ptr, s.len);
+copy[s.len] = '\0';</code></pre>
+
+<h2 id="line">Method, path and query string</h2>
+<table>
+  <thead><tr><th>Function</th><th>Returns</th></tr></thead>
+  <tbody>
+    <tr><td><code>ez_req_method(req)</code></td><td><code>EZ_GET</code>, <code>EZ_POST</code> and so on, or <code>EZ_METHOD_OTHER</code></td></tr>
+    <tr><td><code>ez_req_method_name(req)</code></td><td>The method as sent, for example <code>"PATCH"</code></td></tr>
+    <tr><td><code>ez_req_path(req)</code></td><td>The path as sent, still percent-encoded, without the query string: <code>/search</code> for <code>/search?q=fish</code></td></tr>
+    <tr><td><code>ez_req_query_string(req)</code></td><td>Everything after <code>?</code>, undecoded, or an empty string</td></tr>
+  </tbody>
+</table>
+
+<h2 id="query">Query-string values</h2>
+<pre><code>ez_str q = EZ_LIT("");               <span class="c">/* default when absent */</span>
+ez_req_query(req, "q", &amp;q);          <span class="c">/* /search?q=fish+%26+chips  →  "fish &amp; chips" */</span></code></pre>
+<p>Returns the first value for the name, percent-decoded with <code>+</code> read as a space, or false if the name isn't there. A name with no <code>=</code> gives an empty value. Only the first of repeated names is returned.</p>
+
+<h2 id="form">Form fields</h2>
+<pre><code>ez_str email;
+<span class="k">if</span> (!ez_req_form(req, "email", &amp;email) || email.len == 0)
+    <span class="k">return</span> ez_res_error(res, 422);</code></pre>
+<p>Reads a field from an HTML form posted with the default encoding, <code>application/x-www-form-urlencoded</code>. Values are decoded the same way as query values. It returns false for any other content type, so a form field can't be faked through a JSON body. Two limits to know:</p>
+<ul>
+  <li><strong>File uploads</strong> (<code>multipart/form-data</code>) aren't supported yet. Read the raw body if you need them now.</li>
+  <li>Only the <strong>first value</strong> of a repeated name is returned, so a group of checkboxes with the same name needs distinct names for now (<code>tag_1</code>, <code>tag_2</code>…).</li>
+</ul>
+<p>There is no model binding: read each field, check it, and convert it yourself. That is more typing than ASP.NET Core, and every conversion is visible.</p>
+
+<h2 id="body">The body</h2>
+<pre><code>ez_str body = ez_req_body(req);      <span class="c">/* the whole body, already received */</span></code></pre>
+<p>The whole body has arrived before the handler runs, whether it was sent with <code>Content-Length</code> or chunked. Bodies larger than <code>--max-body-bytes</code> (1 MiB by default) are refused with 413 before any of your code runs. A client that sends <code>Expect: 100-continue</code> gets its <code>100 Continue</code> automatically. There's no JSON parser built in; pick a small one if you need JSON.</p>
+
+<h2 id="headers">Headers</h2>
+<pre><code>ez_str ua;
+<span class="k">if</span> (ez_req_header(req, "User-Agent", &amp;ua)) ...</code></pre>
+<p>The name is matched ignoring case. If a header was sent more than once, the first is returned. <code>out</code> may be <code>NULL</code> to only check whether the header is there. A request can carry up to 64 headers, and the request line plus headers can't exceed <code>--max-header-bytes</code> (16 KiB); bigger requests get 431.</p>
+
+<h2 id="cookies">Cookies</h2>
+<pre><code>ez_str theme;
+<span class="k">if</span> (ez_req_cookie(req, "theme", &amp;theme) &amp;&amp; ez_str_eq(theme, "dark")) ...</code></pre>
+<p>Finds a cookie by its exact name in the <code>Cookie</code> headers, and returns its value as the browser sent it, with surrounding quotes removed. Cookie values aren't decoded. Treat them like any other input: the browser's user can set them to anything. Setting cookies is on <a href="/responses#cookies">Responses</a>.</p>
+
+<h2 id="params">Route parameters</h2>
+<p><code>ez_req_param(req, "id", &amp;out)</code> reads a <code>:id</code> or <code>*id</code> from the route. See <a href="/routing#params">Routing</a>.</p>
+
+<h2 id="memory">Memory for the request</h2>
+<pre><code><span class="k">void</span> *ez_req_alloc(ez_req *req, size_t size);</code></pre>
+<p>Memory that is freed automatically when the request ends. It is suitably aligned for any type. It returns <code>NULL</code> past the per-request limit (1 MiB, shared with everything else the request uses); return -1 when that happens.</p>
+
+<h2 id="items">Passing data along: items</h2>
+<pre><code>ez_req_set_item(req, "user", user);              <span class="c">/* in middleware */</span>
+<span class="k">const</span> user_info *u = ez_req_item(req, "user");    <span class="c">/* in a handler or page; NULL if not set */</span></code></pre>
+<p>A small store, like <code>HttpContext.Items</code>, for handing values from middleware to the handler, the page and its layout. Keys are compared as strings. The key and the value must stay valid for the whole request: string literals, static data, or memory from <code>ez_req_alloc()</code>. Setting a key again replaces its value. There is room for 8 keys; <code>ez_req_set_item</code> returns -1 when they are used up.</p>

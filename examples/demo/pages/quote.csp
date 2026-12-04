@@ -1,0 +1,104 @@
+@page "/quote" GET POST
+@layout layout
+@include <stdio.h>
+@include "store.h"
+@include "web.h"
+@code {
+enum { QUOTE_MAX_QTY = 999 };
+
+/* The form field for a product's quantity: "q_7". */
+static const char *quote_field(ez_req *req, int id)
+{
+    char *s = ez_req_alloc(req, 16);
+    if (s)
+        snprintf(s, 16, "q_%d", id);
+    return s ? s : "";
+}
+}
+@{
+    ez_view_set(view, "title", "Build a quote");
+    bool posted = ez_req_method(req) == EZ_POST;
+    long *qty = ez_req_alloc(req, store_nproducts * sizeof *qty);
+    ez_str *typed = ez_req_alloc(req, store_nproducts * sizeof *typed);
+    bool *bad = ez_req_alloc(req, store_nproducts * sizeof *bad);
+    if (!qty || !typed || !bad)
+        return -1;
+
+    /* Read and check every quantity. What was typed is kept, so a mistake can be corrected. */
+    size_t nbad = 0, nitems = 0;
+    long long subtotal = 0;
+    for (size_t i = 0; i < store_nproducts; i++) {
+        qty[i] = 0;
+        bad[i] = false;
+        typed[i] = EZ_LIT("");
+        if (posted) {
+            ez_req_form(req, quote_field(req, store_products[i].id), &typed[i]);
+            if (typed[i].len && !demo_parse_uint(typed[i], QUOTE_MAX_QTY, &qty[i])) {
+                bad[i] = true;
+                nbad++;
+            } else if (qty[i] > 0) {
+                nitems++;
+                subtotal += qty[i] * store_products[i].price_cents;
+            }
+        }
+    }
+
+    /* "Add to a quote" on a product page links here with ?add=ID. */
+    ez_str add = EZ_LIT("");
+    long add_id = 0;
+    if (!posted && ez_req_query(req, "add", &add) && demo_parse_uint(add, 1000000, &add_id)) {
+        for (size_t i = 0; i < store_nproducts; i++)
+            if (store_products[i].id == add_id)
+                typed[i] = EZ_LIT("1");
+    }
+
+    /* A form with mistakes is sent back with 422, but as this page, not the error page. */
+    bool done = posted && nbad == 0 && nitems > 0;
+    if (posted && !done)
+        ez_res_status(res, 422);
+    long long gst = store_gst(subtotal);
+    char buf[32];
+}
+<h1>Build a quote</h1>
+<p class="lead">Enter how many of each item you need. Prices exclude GST; GST is added once, on the subtotal, and rounded to the nearest cent.</p>
+@if (posted && nbad) {
+<p class="error" role="alert">Quantities must be whole numbers from 0 to @QUOTE_MAX_QTY. The rows to fix are marked.</p>
+} else if (posted && nitems == 0) {
+<p class="error" role="alert">Enter a quantity for at least one item.</p>
+}
+@if (done) {
+<section class="result" aria-labelledby="result">
+  <h2 id="result">Your quote</h2>
+  <table>
+    <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Each</th><th class="num">Amount</th></tr></thead>
+    <tbody>
+    @for (size_t i = 0; i < store_nproducts; i++) {
+    @if (qty[i] > 0) {
+      <tr><td>@store_products[i].name</td><td class="num">@qty[i]</td><td class="num">@store_money(buf, store_products[i].price_cents)</td><td class="num">@store_money(buf, qty[i] * store_products[i].price_cents)</td></tr>
+    }
+    }
+    </tbody>
+    <tfoot>
+      <tr><th colspan="3">Subtotal</th><td class="num" id="subtotal">@store_money(buf, subtotal)</td></tr>
+      <tr><th colspan="3">GST (10%)</th><td class="num" id="gst">@store_money(buf, gst)</td></tr>
+      <tr class="total"><th colspan="3">Total</th><td class="num" id="total">@store_money(buf, subtotal + gst)</td></tr>
+    </tfoot>
+  </table>
+  <p class="note">Quotes aren't saved anywhere: this demo has no database yet. Change the quantities below and work it out again.</p>
+</section>
+}
+<form class="quote" method="post" action="/quote">
+  <table>
+    <thead><tr><th>Item</th><th class="num">Each, ex GST</th><th class="num">Quantity</th></tr></thead>
+    <tbody>
+    @for (size_t i = 0; i < store_nproducts; i++) {
+      <tr class="@(bad[i] ? "bad" : "")">
+        <td><a href="/products/@store_products[i].id">@store_products[i].name</a> <span class="unit">@store_products[i].unit</span></td>
+        <td class="num">@store_money(buf, store_products[i].price_cents)</td>
+        <td class="num"><input name="q_@(store_products[i].id)" value="@typed[i]" inputmode="numeric" size="4" aria-label="Quantity of @store_products[i].name"></td>
+      </tr>
+    }
+    </tbody>
+  </table>
+  <p><button class="button">Work it out</button></p>
+</form>

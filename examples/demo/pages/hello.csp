@@ -1,0 +1,10 @@
+@page "/hello/:name"
+@layout layout
+@{
+    ez_str name = EZ_LIT("");
+    ez_req_param(req, "name", &name);
+    ez_view_set(view, "title", "Hello");
+}
+<h1>Hello, @name!</h1>
+<p>The name came from the address through the route <code>/hello/:name</code>. ezweb percent-decoded it, and the page escaped it on the way out, so <a href="/hello/%3Cb%3Ebold%3C%2Fb%3E">/hello/&lt;b&gt;bold&lt;/b&gt;</a> shows the tags as text instead of making the page bold.</p>
+<p><a href="/">Back to the shop</a></p>

@@ -1,0 +1,220 @@
+/* The ez_req_* accessors: headers, parameters, query strings, forms, cookies, items, and path
+ * splitting. */
+#include "ez_internal.h"
+
+#include <string.h>
+
+ez_method ez_req_method(const ez_req *req)
+{
+    return req->method;
+}
+
+ez_str ez_req_method_name(const ez_req *req)
+{
+    return req->method_name;
+}
+
+ez_str ez_req_path(const ez_req *req)
+{
+    return req->path;
+}
+
+ez_str ez_req_query_string(const ez_req *req)
+{
+    return req->query;
+}
+
+ez_str ez_req_body(const ez_req *req)
+{
+    return req->body;
+}
+
+bool ez_req_header(const ez_req *req, const char *name, ez_str *out)
+{
+    for (size_t i = 0; i < req->nheaders; i++) {
+        if (ez_str_ieq_cstr(req->headers[i].name, name)) {
+            if (out)
+                *out = req->headers[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ez_req_param(const ez_req *req, const char *name, ez_str *out)
+{
+    for (size_t i = 0; i < req->nparams; i++) {
+        if (ez_str_eq_cstr(req->params[i].name, name)) {
+            if (out)
+                *out = req->params[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Decodes a query-string key or value into the request arena. (The arena pointer is not const
+ * even when the request is.) */
+static bool decode_part(const ez_req *req, const char *s, size_t len, ez_str *out)
+{
+    char *d = ez_arena_alloc(req->arena, len + 1);
+    if (!d)
+        return false;
+    ssize_t n = ez_percent_decode(s, len, d, true);
+    if (n < 0)
+        return false;
+    d[n] = '\0';
+    *out = (ez_str){ d, (size_t)n };
+    return true;
+}
+
+/* Finds name in "a=1&b=2" data, decoding keys and values. */
+static bool find_pair(const ez_req *req, ez_str data, const char *name, ez_str *out)
+{
+    const char *p = data.ptr;
+    const char *end = p ? p + data.len : p;
+    while (p < end) {
+        const char *amp = memchr(p, '&', (size_t)(end - p));
+        if (!amp)
+            amp = end;
+        const char *eq = memchr(p, '=', (size_t)(amp - p));
+        const char *key_end = eq ? eq : amp;
+        ez_str key;
+        if (decode_part(req, p, (size_t)(key_end - p), &key) && ez_str_eq_cstr(key, name)) {
+            ez_str value = { "", 0 };
+            if (eq && !decode_part(req, eq + 1, (size_t)(amp - eq - 1), &value))
+                return false;
+            if (out)
+                *out = value;
+            return true;
+        }
+        if (amp == end)
+            break;
+        p = amp + 1;
+    }
+    return false;
+}
+
+bool ez_req_query(const ez_req *req, const char *name, ez_str *out)
+{
+    return find_pair(req, req->query, name, out);
+}
+
+/* True when the media type in a Content-Type value is `type`, ignoring case and parameters. */
+static bool media_type_is(ez_str v, const char *type)
+{
+    size_t n = 0;
+    while (n < v.len && v.ptr[n] != ';' && v.ptr[n] != ' ' && v.ptr[n] != '\t')
+        n++;
+    return ez_str_ieq_cstr((ez_str){ v.ptr, n }, type);
+}
+
+bool ez_req_form(const ez_req *req, const char *name, ez_str *out)
+{
+    ez_str ct;
+    if (!ez_req_header(req, "Content-Type", &ct) || !media_type_is(ct, "application/x-www-form-urlencoded"))
+        return false;
+    return find_pair(req, req->body, name, out);
+}
+
+bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out)
+{
+    size_t nl = strlen(name);
+    for (size_t h = 0; h < req->nheaders; h++) {
+        if (!ez_str_ieq_cstr(req->headers[h].name, "cookie"))
+            continue;
+        const char *p = req->headers[h].value.ptr;
+        const char *end = p + req->headers[h].value.len;
+        while (p < end) {
+            while (p < end && (*p == ' ' || *p == '\t'))
+                p++;
+            const char *semi = memchr(p, ';', (size_t)(end - p));
+            const char *pair_end = semi ? semi : end;
+            const char *eq = memchr(p, '=', (size_t)(pair_end - p));
+            if (eq) {
+                const char *key_end = eq;
+                while (key_end > p && (key_end[-1] == ' ' || key_end[-1] == '\t'))
+                    key_end--;
+                if ((size_t)(key_end - p) == nl && memcmp(p, name, nl) == 0) {
+                    const char *v = eq + 1, *v_end = pair_end;
+                    while (v < v_end && (*v == ' ' || *v == '\t'))
+                        v++;
+                    while (v_end > v && (v_end[-1] == ' ' || v_end[-1] == '\t'))
+                        v_end--;
+                    if (v_end - v >= 2 && *v == '"' && v_end[-1] == '"') {
+                        v++;
+                        v_end--;
+                    }
+                    if (out)
+                        *out = (ez_str){ v, (size_t)(v_end - v) };
+                    return true;
+                }
+            }
+            if (!semi)
+                break;
+            p = semi + 1;
+        }
+    }
+    return false;
+}
+
+int ez_req_set_item(ez_req *req, const char *key, void *value)
+{
+    if (!key)
+        return -1;
+    for (size_t i = 0; i < req->nitems; i++) {
+        if (strcmp(req->items[i].key, key) == 0) {
+            req->items[i].value = value;
+            return 0;
+        }
+    }
+    if (req->nitems >= EZ_MAX_ITEMS)
+        return -1;
+    req->items[req->nitems].key = key;
+    req->items[req->nitems].value = value;
+    req->nitems++;
+    return 0;
+}
+
+void *ez_req_item(const ez_req *req, const char *key)
+{
+    for (size_t i = 0; key && i < req->nitems; i++)
+        if (strcmp(req->items[i].key, key) == 0)
+            return req->items[i].value;
+    return NULL;
+}
+
+void *ez_req_alloc(ez_req *req, size_t size)
+{
+    return ez_arena_alloc(req->arena, size);
+}
+
+int ez_req_split_path(ez_req *req)
+{
+    req->nseg = 0;
+    if (req->path.len == 0 || req->path.ptr[0] != '/')
+        return 400;
+    const char *p = req->path.ptr + 1;
+    const char *end = req->path.ptr + req->path.len;
+    if (p == end)
+        return 0; /* "/" has no segments */
+    for (;;) {
+        const char *slash = memchr(p, '/', (size_t)(end - p));
+        const char *seg_end = slash ? slash : end;
+        if (req->nseg >= EZ_MAX_SEGMENTS)
+            return 414;
+        size_t raw = (size_t)(seg_end - p);
+        char *d = ez_arena_alloc(req->arena, raw + 1);
+        if (!d)
+            return 414;
+        ssize_t n = ez_percent_decode(p, raw, d, false);
+        if (n < 0)
+            return 400;
+        d[n] = '\0';
+        req->seg[req->nseg++] = (ez_str){ d, (size_t)n };
+        if (!slash)
+            break;
+        p = slash + 1; /* a trailing slash gives a final empty segment */
+    }
+    return 0;
+}

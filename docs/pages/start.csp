@@ -1,0 +1,119 @@
+@page "/start"
+@layout layout
+<h2 id="needs">What you need</h2>
+<ul>
+  <li><strong>Linux.</strong> ezweb uses epoll, <code>sendfile</code>, <code>signalfd</code> and <code>openat2</code>, so it doesn't build on Windows or macOS. On Windows, use WSL2. Kernel 5.6 or newer gives the strictest static-file checks; older kernels fall back to a slightly weaker method (see <a href="/static">Static files</a>).</li>
+  <li><strong>A C compiler:</strong> tested with GCC 14 and Clang 19.</li>
+  <li><strong>CMake 3.25 or newer, and Ninja.</strong></li>
+  <li><strong>llhttp,</strong> the HTTP parser from Node.js, found through pkg-config.</li>
+</ul>
+<p>On Debian 13 (including under WSL2) that is:</p>
+<pre><code>sudo apt install build-essential cmake ninja-build pkg-config clang libllhttp-dev</code></pre>
+<p>On Windows, install Debian first from an administrator PowerShell with <code>wsl --install -d Debian</code>, then run everything on this page inside it. Keep the source on the Linux side or under <code>/mnt/</code>; both work, though builds are faster on the Linux side.</p>
+
+<h2 id="build">Build and test ezweb</h2>
+<pre><code>git clone https://github.com/Austayo/ezweb.git
+cd ezweb
+cmake --preset debug
+cmake --build --preset debug
+ctest --preset debug</code></pre>
+<p>The <code>debug</code> preset builds with AddressSanitizer and UndefinedBehaviorSanitizer, which is what you want while developing. The other presets are described in <a href="/testing">Testing</a>. Warnings are errors in every preset.</p>
+
+<h2 id="example">Run the example</h2>
+<pre><code>cd examples/hello
+../../build/debug/hello --port 8080</code></pre>
+<p>Open <code>http://localhost:8080/</code>. The log shows each worker starting, then one line per request:</p>
+<pre><code>2026-12-04T03:12:09.114Z w0     info  started (pid 4123)
+2026-12-04T03:12:11.502Z w2     info  127.0.0.1:51874 "GET /hello/world" 200 33 0.06ms</code></pre>
+<p>Stop it with Ctrl+C. The example's source, <code>examples/hello/hello.c</code>, writes its responses by hand without pages, which shows the lower-level API.</p>
+
+<h2 id="first-app">A first app with pages</h2>
+<p>Lay the project out next to the <code>ezweb</code> directory:</p>
+<pre><code>myapp/
+  CMakeLists.txt
+  src/main.c
+  pages/layout.csp
+  pages/index.csp
+  www/site.css</code></pre>
+
+<span class="file">CMakeLists.txt</span>
+<pre><code>cmake_minimum_required(VERSION 3.25)
+project(myapp LANGUAGES C)
+set(CMAKE_C_STANDARD 17)
+
+add_subdirectory(../ezweb ezweb)          <span class="c"># builds the library and the page compiler</span>
+
+add_executable(myapp src/main.c)
+target_link_libraries(myapp PRIVATE ez ez_flags)   <span class="c"># ez_flags: warnings and hardening</span>
+
+file(GLOB_RECURSE PAGES CONFIGURE_DEPENDS pages/*.csp)
+ez_add_pages(myapp BASE pages REGISTER app_pages_register PAGES ${PAGES})</code></pre>
+<p><code>ez_add_pages</code> runs the page compiler, <code>ez_cspc</code>, over every page and adds the generated C file to the program. The generated file defines <code>app_pages_register()</code>, which adds a route for every page.</p>
+
+<span class="file">src/main.c</span>
+<pre><code><span class="k">#include</span> &lt;ez/ez.h&gt;
+
+<span class="k">int</span> app_pages_register(ez_app *app, <span class="k">void</span> *ctx);
+
+<span class="k">static int</span> setup(ez_app *app)
+{
+    <span class="k">if</span> (app_pages_register(app, NULL) != 0)
+        <span class="k">return</span> -1;
+    <span class="k">return</span> ez_static(app, "/static", "www");
+}
+
+<span class="k">int</span> main(<span class="k">int</span> argc, <span class="k">char</span> **argv)
+{
+    <span class="k">return</span> ez_main(argc, argv, setup);
+}</code></pre>
+
+<span class="file">pages/layout.csp</span>
+<pre><code>&lt;!doctype html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+&lt;meta charset="utf-8"&gt;
+&lt;title&gt;@@ez_view_get(view, "title")&lt;/title&gt;
+&lt;link rel="stylesheet" href="/static/site.css"&gt;
+&lt;/head&gt;
+&lt;body&gt;
+@@render_body()
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+
+<span class="file">pages/index.csp</span>
+<pre><code>@@page "/"
+@@layout layout
+@@{
+    ez_str who = EZ_LIT("world");
+    ez_req_query(req, "who", &amp;who);
+    ez_view_set(view, "title", "Home");
+}
+&lt;h1&gt;Hello, @@who!&lt;/h1&gt;
+&lt;p&gt;Try &lt;a href="/?who=%3Cb%3Eyou%3C/b%3E"&gt;this link&lt;/a&gt;: the tags come out as text.&lt;/p&gt;</code></pre>
+
+<p>Build and run it:</p>
+<pre><code>cd myapp
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+./build/myapp --port 8080</code></pre>
+<p>The static directory, <code>www</code>, is relative to the directory the server is started in.</p>
+
+<h2 id="errors">When a page has a mistake</h2>
+<p>A syntax error in a page stops the build with its position:</p>
+<pre><code>pages/index.csp:7:1: error: '@@' must be followed by a name, '(', '{', '*' or another '@@' (write @@@@ for a literal @@)</code></pre>
+<p>A mistake in the C inside a page is reported by the C compiler, also at the line in the <code>.csp</code> file, because the generated code carries <code>#line</code> directives:</p>
+<pre><code>pages/index.csp:4:5: error: unknown type name 'ez_strr'; did you mean 'ez_str'?</code></pre>
+
+<h2 id="demo">A fuller example: the demo app</h2>
+<p><code>examples/demo</code> holds Bluegum Hardware: a made-up hardware shop that uses every part of the framework in one small app. It has a catalogue you can search, filter, sort and page through, product pages, a quote form that checks what was typed and works out GST, settings kept in cookies with a one-time "saved" message, a nested layout, partials with parameters, a JSON API written as a plain C handler, middleware, and custom error pages. It is built the same way as the app above, as its own CMake project that pulls ezweb in with <code>add_subdirectory</code>.</p>
+<pre><code>cd examples/demo
+cmake --preset release &amp;&amp; cmake --build --preset release
+build/release/ezweb-demo --port 8080</code></pre>
+<p>Its "About this demo" pages list each feature with the file that uses it, and show what the server saw of your request. <code>ctest --preset debug</code> runs its smoke test, which drives every feature over HTTP. See <code>examples/demo/README.md</code> for the details.</p>
+
+<h2 id="next">Next</h2>
+<ul>
+  <li>Read the demo's pages alongside <a href="/pages">Pages</a> for the full syntax.</li>
+  <li><a href="/layouts">Layouts, sections and partials</a> for sharing page structure.</li>
+  <li><a href="/lifecycle">Processes and requests</a> before writing anything that keeps state.</li>
+</ul>

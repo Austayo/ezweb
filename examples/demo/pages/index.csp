@@ -1,0 +1,39 @@
+@page "/"
+@layout layout
+@include "store.h"
+@include "web.h"
+@{
+    ez_view_set(view, "title", "Home");
+    const demo_prefs *prefs = demo_prefs_get(req);
+    static const int featured[] = { 7, 9, 4, 12 };
+}
+@section hero {
+<section class="hero">
+  <div class="inner">
+    @if (prefs->name[0]) {
+    <h1>Welcome back, @prefs->name.</h1>
+    } else {
+    <h1>Good tools, fair prices.</h1>
+    }
+    <p>A made-up hardware shop, built to show what ezweb can do. Every page here is a <code>.csp</code> file compiled into one C program, served without a line of JavaScript.</p>
+    <p class="actions"><a class="button" href="/products">Browse the catalogue</a> <a class="button ghost" href="/about">How this demo works</a></p>
+  </div>
+</section>
+}
+<h2>Popular this week</h2>
+<div class="cards">
+@for (size_t i = 0; i < sizeof featured / sizeof featured[0]; i++) {
+@partial(parts/product_card, store_find(featured[i]))
+}
+</div>
+
+<h2>Things to try</h2>
+<ul class="tries">
+  <li><a href="/products?q=screws">Search for screws</a>, or <a href="/products?category=Garden&amp;sort=price">sort the garden range by price</a>. Filters live in the address, so every result can be bookmarked.</li>
+  <li><a href="/quote">Build a quote</a>. GST is worked out in whole cents, and a bad quantity sends the form back with the rows marked.</li>
+  <li><a href="/settings">Tell us your name</a>, kept in a cookie, and switch the prices to include GST. Try a name like <code>&lt;b&gt;Sam&lt;/b&gt;</code>: it comes back as text, never as HTML.</li>
+  <li>Say hello through a route parameter: <a href="/hello/world">/hello/world</a>.</li>
+  <li>Fetch <a href="/api/products?category=Safety">the safety range as JSON</a>, from a handler written in plain C.</li>
+  <li><a href="/about/request">Inspect your request</a> and see which worker process answered it.</li>
+  <li>Visit <a href="/about/errors">the error examples</a> to see the custom 404 and 500 pages.</li>
+</ul>

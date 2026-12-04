@@ -1,0 +1,106 @@
+@page "/layouts"
+@layout layout
+<h2 id="layouts">Layouts</h2>
+<p>A layout is a <code>.csp</code> file that holds the parts every page shares (the <code>&lt;head&gt;</code>, the navigation, the footer) and marks where the page goes with <code>@@render_body()</code>. A page picks its layout with <code>@@layout</code>.</p>
+<span class="file">pages/layout.csp</span>
+<pre><code>@@{
+    <span class="k">const char</span> *title = ez_view_get(view, "title");
+    <span class="k">if</span> (!title)
+        title = "My app";
+}
+&lt;!doctype html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+&lt;meta charset="utf-8"&gt;
+&lt;title&gt;@@title&lt;/title&gt;
+&lt;link rel="stylesheet" href="/static/site.css"&gt;
+@@render_section("head")
+&lt;/head&gt;
+&lt;body&gt;
+&lt;nav&gt;@@partial(nav)&lt;/nav&gt;
+&lt;main&gt;
+@@render_body()
+&lt;/main&gt;
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+<span class="file">pages/jobs/show.csp</span>
+<pre><code>@@page "/jobs/:id"
+@@layout layout
+@@{ ez_view_set(view, "title", "Job 1042"); }
+&lt;h1&gt;Job 1042&lt;/h1&gt;</code></pre>
+<ul>
+  <li><strong>The page runs first,</strong> then the layout. That is what lets the page set the title, or anything else the layout reads, before the layout writes the <code>&lt;head&gt;</code>.</li>
+  <li><strong>If the page redirects or sends an error,</strong> the layout doesn't run at all. An error then goes through the status page, which normally has a layout of its own.</li>
+  <li>A layout can contain any page syntax: code, conditions, partials, and reading <code>req</code> (the path, cookies, items set by middleware). It can't take <code>@@params</code>.</li>
+  <li>A file is a layout because it calls <code>@@render_body()</code>. Naming a file that doesn't as a <code>@@layout</code> is a build error.</li>
+</ul>
+
+<h3 id="nested">Layouts inside layouts</h3>
+<p>A layout can have its own <code>@@layout</code>. An admin area can wrap its pages in an admin layout, which is itself wrapped in the site's layout:</p>
+<span class="file">pages/admin/layout.csp</span>
+<pre><code>@@layout layout
+&lt;div class="admin"&gt;
+  &lt;aside&gt;@@partial(admin/menu)&lt;/aside&gt;
+  &lt;section&gt;
+@@render_body()
+  &lt;/section&gt;
+&lt;/div&gt;</code></pre>
+<p>A page with <code>@@layout admin/layout</code> renders first, then the admin layout around it, then the site layout around both. A chain of layouts that leads back to itself is a build error.</p>
+
+<h2 id="values">Passing values to the layout</h2>
+<pre><code>ez_view_set(view, "title", "Open jobs");            <span class="c">/* in the page */</span>
+<span class="k">const char</span> *t = ez_view_get(view, "title");         <span class="c">/* in the layout; NULL if not set */</span></code></pre>
+<p>The view carries up to 8 string values, the equivalent of <code>ViewData</code>. Setting a key again replaces it. The value must stay valid until the request ends: a string literal, static data, a string the framework gave you, or memory from <code>ez_req_alloc()</code>, but not a local array in the page. To flag something without a value, set any non-NULL string and test for it, as this site does with <code>hide_title</code>.</p>
+<p>For values that aren't strings, or that middleware provides for every page (the signed-in user, say), use <a href="/requests#items">request items</a>.</p>
+
+<h2 id="sections">Sections</h2>
+<p>A section is a named piece of markup that a page provides and the layout places, for example extra <code>&lt;head&gt;</code> tags or a sidebar.</p>
+<pre><code><span class="c">&lt;!-- in the page --&gt;</span>
+@@section head {
+&lt;link rel="stylesheet" href="/static/jobs.css"&gt;
+}
+
+<span class="c">&lt;!-- in the layout --&gt;</span>
+@@if (ez_view_has_section(view, "sidebar")) {
+&lt;aside&gt;@@render_section("sidebar")&lt;/aside&gt;
+}</code></pre>
+<ul>
+  <li>A section's markup can use everything a page can, including values, conditions and partials. It runs where it appears in the page, and its output is kept for the layout instead of going into the body.</li>
+  <li><code>@@render_section("name")</code> writes the section, or nothing if the page didn't define it. <code>ez_view_has_section(view, "name")</code> says whether it did, so the layout can leave out the surrounding markup or show a default.</li>
+  <li>A page can define up to 8 sections. A layout in the middle of a chain can define sections too, for the layouts around it.</li>
+</ul>
+
+<h2 id="partials">Partials</h2>
+<p>A partial is a <code>.csp</code> file without <code>@@page</code> that other files render in place, with arguments if it declares <code>@@params</code>:</p>
+<span class="file">pages/parts/badge.csp</span>
+<pre><code>@@params(<span class="k">const char</span> *label, <span class="k">bool</span> warn)
+&lt;span class="@@(warn ? "badge warn" : "badge")"&gt;@@label&lt;/span&gt;</code></pre>
+<pre><code>&lt;td&gt;@@partial(parts/badge, "Overdue", j-&gt;due_at &lt; now)&lt;/td&gt;</code></pre>
+<ul>
+  <li>The first argument is the partial's name; the rest go to its <code>@@params</code>, and the C compiler checks their number and types.</li>
+  <li>A partial sees <code>req</code>, <code>res</code> and <code>view</code>, so it can read the request and set view values too.</li>
+  <li>Partials can render other partials. A partial can't have <code>@@layout</code>, since it is rendered inside whatever calls it; the build reports that as an error.</li>
+  <li>If a partial returns -1, the page that called it fails with it.</li>
+</ul>
+<p>The equivalents of ASP.NET's <code>_ViewImports</code> and <code>_ViewStart</code> don't exist: every page names its layout and its includes itself. That is a little repetitive, and means a page can be read on its own.</p>
+
+<h2 id="status">Status pages</h2>
+<p>A page marked <code>@@status_page</code> renders the body of every error response the app sends: 404 and 405 from routing, 500 when a handler fails, and anything sent with <code>ez_res_error()</code>. It doesn't need <code>@@page</code>. The status and headers are already set when it runs; <code>ez_res_get_status(res)</code> says which error it is.</p>
+<span class="file">pages/error.csp</span>
+<pre><code>@@status_page
+@@layout layout
+@@{
+    <span class="k">int</span> status = ez_res_get_status(res);
+    ez_view_set(view, "title", status == 404 ? "Page not found" : "Something went wrong");
+}
+@@if (status == 404) {
+&lt;p&gt;There's no page at &lt;code&gt;@@ez_req_path(req)&lt;/code&gt;.&lt;/p&gt;
+} else {
+&lt;p&gt;The server answered with status @@status.&lt;/p&gt;
+}</code></pre>
+<ul>
+  <li>Keep status pages simple. If one fails, the plain-text error is sent instead and a warning is logged.</li>
+  <li>A status page must not change the status. Sending a redirect from it counts as failing.</li>
+  <li>There is one status page per app. Only the last one registered counts.</li>
+</ul>
+<p>This documentation site's own status page is the one above; open any address under this site that doesn't exist to see it.</p>

@@ -1,0 +1,10 @@
+@* A navigation link, marked as the current page when the address is at or under href. *@
+@params(const char *href, const char *label)
+@include <string.h>
+@{
+    ez_str path = ez_req_path(req);
+    size_t n = strlen(href);
+    bool current = n == 1 ? path.len == 1
+                          : path.len >= n && memcmp(path.ptr, href, n) == 0 && (path.len == n || path.ptr[n] == '/');
+}
+<a href="@href"@raw(current ? " aria-current=\"page\"" : "")>@label</a>

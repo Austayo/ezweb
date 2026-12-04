@@ -1,0 +1,31 @@
+@page "/about/request"
+@layout about/layout
+@include <unistd.h>
+@include "web.h"
+@code {
+static const char *const inspected_headers[] = {
+    "Host", "User-Agent", "Accept", "Accept-Language", "Accept-Encoding", "Referer", "Cookie",
+};
+}
+@{
+    ez_view_set(view, "title", "Request inspector");
+    ez_str query = ez_req_query_string(req);
+}
+<h1>Request inspector</h1>
+<p class="lead">What the server read from your request, written back out through <code>@@value</code>, which escapes it.</p>
+<table class="kv">
+  <tbody>
+    <tr><th>Method</th><td><code>@ez_req_method_name(req)</code></td></tr>
+    <tr><th>Path</th><td><code>@ez_req_path(req)</code></td></tr>
+    <tr><th>Query string</th><td>@if (query.len) {<code>@query</code>} else {<em>none</em>; try <a href="/about/request?colour=blue&amp;size=%3Cbig%3E">adding one</a>}</td></tr>
+    @for (size_t i = 0; i < sizeof inspected_headers / sizeof inspected_headers[0]; i++) {
+    @{ ez_str v = EZ_LIT(""); bool present = ez_req_header(req, inspected_headers[i], &v); }
+    <tr><th>@inspected_headers[i]</th><td>@if (present) {<code>@v</code>} else {<em>not sent</em>}</td></tr>
+    }
+  </tbody>
+</table>
+
+<h2 id="worker">Which process answered</h2>
+<p>This request was answered by worker process <strong>@getpid()</strong>, which has served <strong>@demo_served()</strong> requests since it started.</p>
+<p>ezweb runs one worker process per CPU core. Each keeps its own memory, so the count above belongs to that worker alone. Reload this page a few times: as connections land on different workers, the process number changes and each count climbs on its own. That's also why shared data belongs in a database, not in a variable.</p>
+<p>The response to this page also carries a <code>Server-Timing</code> header, added by middleware after the page was built. Your browser's developer tools show it next to the request.</p>

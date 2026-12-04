@@ -1,0 +1,70 @@
+@page "/config"
+@layout layout
+<p>An ezweb server is configured on its command line. <code>ez_main()</code> reads the options below before calling <code>setup</code>, and <code>--help</code> lists them. There is no configuration file; settings that belong to the app (a data directory, say) are best read from environment variables in <code>setup</code>, as this site does with <code>DOCS_WWW</code>.</p>
+
+<h2 id="options">Options</h2>
+<table>
+  <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>-b</code>, <code>--bind ADDR</code></td><td><code>0.0.0.0</code></td><td>Address to listen on. Use <code>127.0.0.1</code> to accept connections from this machine only, for example behind a VPN endpoint or a proxy.</td></tr>
+    <tr><td><code>-p</code>, <code>--port PORT</code></td><td><code>8080</code></td><td>Port to listen on. Ports below 1024 need root (then use <code>--user</code>) or the <code>CAP_NET_BIND_SERVICE</code> capability.</td></tr>
+    <tr><td><code>-w</code>, <code>--workers N</code></td><td>one per CPU</td><td>Worker processes, at most 64. One per core is right for most uses.</td></tr>
+    <tr><td><code>-u</code>, <code>--user NAME</code></td><td>none</td><td>Account to switch to once the port is open. Only works when started as root; a server started as root without it logs a warning.</td></tr>
+    <tr><td><code>--max-conns N</code></td><td>1024</td><td>Open connections per worker. A worker at its limit stops accepting, and new connections go to the other workers or wait in the kernel's queue.</td></tr>
+    <tr><td><code>--max-header-bytes N</code></td><td>16k</td><td>The request line plus all headers. Larger requests get 431.</td></tr>
+    <tr><td><code>--max-body-bytes N</code></td><td>1m</td><td>The request body. Larger bodies get 413 before any app code runs.</td></tr>
+    <tr><td><code>--header-timeout MS</code></td><td>10000</td><td>Time a client has to send a request's headers.</td></tr>
+    <tr><td><code>--keepalive-timeout MS</code></td><td>5000</td><td>How long an idle keep-alive connection stays open.</td></tr>
+    <tr><td><code>--drain-timeout MS</code></td><td>10000</td><td>Time workers get to finish their requests when stopping or restarting.</td></tr>
+    <tr><td><code>--log-level LEVEL</code></td><td><code>info</code></td><td><code>error</code>, <code>warn</code>, <code>info</code> or <code>debug</code>.</td></tr>
+    <tr><td><code>-q</code>, <code>--quiet</code></td><td>off</td><td>No access log lines. Errors and warnings are still logged.</td></tr>
+    <tr><td><code>-h</code>, <code>--help</code></td><td></td><td>Prints the options and exits.</td></tr>
+  </tbody>
+</table>
+<p>Sizes take a <code>k</code> or <code>m</code> suffix (<code>--max-body-bytes 8m</code>). A bad value stops the server with a message rather than being ignored.</p>
+
+<h2 id="fixed">Limits that aren't options yet</h2>
+<table>
+  <thead><tr><th>Limit</th><th>Value</th></tr></thead>
+  <tbody>
+    <tr><td>Time to receive the body</td><td>30 s</td></tr>
+    <tr><td>Time to write the response</td><td>30 s</td></tr>
+    <tr><td>Memory per request (<code>ez_req_alloc</code> and everything the request holds)</td><td>1 MiB</td></tr>
+    <tr><td>Response body built in memory (files sent from a static directory aren't counted)</td><td>16 MiB</td></tr>
+    <tr><td>Requests on one connection before it is closed</td><td>1,000</td></tr>
+    <tr><td>Request headers</td><td>64</td></tr>
+    <tr><td>Response headers set by the app</td><td>32</td></tr>
+    <tr><td>Path segments in a request or route</td><td>32</td></tr>
+    <tr><td>Parameters in a route</td><td>16</td></tr>
+    <tr><td>Middleware functions</td><td>16</td></tr>
+    <tr><td>Static directories</td><td>16</td></tr>
+    <tr><td>Request items</td><td>8</td></tr>
+    <tr><td>View values and sections per page</td><td>8 each</td></tr>
+  </tbody>
+</table>
+
+<h2 id="why">Why every limit exists</h2>
+<p>Each limit closes off a way for one client to hurt everyone else. Header and body sizes, memory per request and connections per worker stop a client from exhausting memory. The timeouts stop slow clients from holding connections open without sending anything ("slowloris"). Closing a connection after 1,000 requests spreads long-lived clients across workers. The defaults suit a business system on a local network; raise <code>--max-body-bytes</code> if the app accepts larger uploads.</p>
+
+<h2 id="headers">Headers the server adds</h2>
+<table>
+  <thead><tr><th>Header</th><th>When</th></tr></thead>
+  <tbody>
+    <tr><td><code>Date</code></td><td>Always</td></tr>
+    <tr><td><code>Content-Length</code></td><td>Whenever the status allows a body (not for 1xx, 204 and 304)</td></tr>
+    <tr><td><code>Content-Type: text/plain; charset=utf-8</code></td><td>When the app didn't set one</td></tr>
+    <tr><td><code>Connection: close</code> or <code>keep-alive</code></td><td>When the connection is closing, or kept open for an HTTP/1.0 client that asked</td></tr>
+    <tr><td><code>X-Content-Type-Options: nosniff</code></td><td>Always: browsers trust the content type instead of guessing</td></tr>
+    <tr><td><code>X-Frame-Options: DENY</code></td><td>Always: no other site can show these pages in a frame (clickjacking)</td></tr>
+    <tr><td><code>Referrer-Policy: same-origin</code></td><td>Always: addresses on this site aren't leaked to other sites through links</td></tr>
+  </tbody>
+</table>
+<p>There's no <code>Server</code> header, so the server doesn't advertise what it is. The app adds <code>Content-Security-Policy</code> itself, in <a href="/middleware#csp">middleware</a>.</p>
+
+<h2 id="http">HTTP support</h2>
+<ul>
+  <li>HTTP/1.1 and HTTP/1.0, with keep-alive and pipelining. HTTP/2 and HTTP/3 aren't supported; a front-end proxy could provide them if they are ever needed.</li>
+  <li>Request bodies with <code>Content-Length</code> or chunked encoding, and <code>Expect: 100-continue</code>.</li>
+  <li>Requests that could be read two ways by a proxy and the server (both <code>Content-Length</code> and <code>Transfer-Encoding</code>, or two different lengths) are refused, which prevents request smuggling.</li>
+  <li>No HTTPS yet: milestone 4 adds it. Until then, use a VPN for remote access.</li>
+</ul>

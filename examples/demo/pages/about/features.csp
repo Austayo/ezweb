@@ -1,0 +1,29 @@
+@page "/about/features"
+@layout about/layout
+@{ ez_view_set(view, "title", "Feature map"); }
+<h1>Feature map</h1>
+<p class="lead">Where each part of ezweb shows up in this demo. Paths are relative to the <code>demo</code> directory.</p>
+<table class="features">
+  <thead><tr><th>Feature</th><th>See it</th><th>Source</th></tr></thead>
+  <tbody>
+    <tr><td>Pages with routes (<code>@@page</code>)</td><td>Every page</td><td><code>pages/*.csp</code></td></tr>
+    <tr><td>Route parameters (<code>:id</code>)</td><td><a href="/products/7">A product</a>, <a href="/hello/world">hello</a></td><td><code>pages/products/show.csp</code>, <code>pages/hello.csp</code></td></tr>
+    <tr><td>Query strings</td><td><a href="/products?q=steel&amp;sort=price">Search, filter, sort, pages</a></td><td><code>pages/products/index.csp</code></td></tr>
+    <tr><td>Forms, validation, 422</td><td><a href="/quote">Quote builder</a></td><td><code>pages/quote.csp</code></td></tr>
+    <tr><td>Post, redirect, get; one-time messages (like <code>TempData</code>)</td><td><a href="/settings">Settings</a></td><td><code>pages/settings.csp</code>, <code>src/web.c</code></td></tr>
+    <tr><td>Cookies</td><td><a href="/settings">Settings</a>: name and GST display</td><td><code>pages/settings.csp</code>, <code>src/web.c</code></td></tr>
+    <tr><td>Layout, with <code>@@render_body()</code></td><td>Every page</td><td><code>pages/layout.csp</code></td></tr>
+    <tr><td>Nested layout</td><td>This section</td><td><code>pages/about/layout.csp</code></td></tr>
+    <tr><td>Sections</td><td>The home page's banner; a product page's <code>&lt;meta&gt;</code> description</td><td><code>pages/index.csp</code>, <code>pages/products/show.csp</code></td></tr>
+    <tr><td>Partials with parameters</td><td>Product cards, prices, stock, the pager, menu links</td><td><code>pages/parts/</code></td></tr>
+    <tr><td><code>@@code</code> helpers and a value joined to text (<code>q_&#64;(id)</code>)</td><td><a href="/quote">Quote builder</a> field names</td><td><code>pages/quote.csp</code></td></tr>
+    <tr><td>Status page for errors</td><td><a href="/about/errors">Error pages</a></td><td><code>pages/error.csp</code></td></tr>
+    <tr><td>Middleware</td><td>Security headers, timing, preferences on every request</td><td><code>src/web.c</code>, registered in <code>src/main.c</code></td></tr>
+    <tr><td>Request items</td><td>Your preferences and the start time, read by the layout</td><td><code>src/web.c</code>, <code>pages/layout.csp</code></td></tr>
+    <tr><td>A handler in plain C</td><td><a href="/api/products?category=Paint">JSON API</a>, <a href="/health">health check</a></td><td><code>src/main.c</code></td></tr>
+    <tr><td>Static files</td><td>The stylesheet and logo</td><td><code>www/</code></td></tr>
+    <tr><td>Escaping</td><td>Set your name to <code>&lt;i&gt;x&lt;/i&gt;</code> in <a href="/settings">Settings</a></td><td>Automatic in every page</td></tr>
+    <tr><td>Worker processes</td><td><a href="/about/request">Request inspector</a></td><td><code>pages/about/request.csp</code></td></tr>
+    <tr><td>Money in whole cents</td><td>Every price and the quote's GST</td><td><code>src/store.c</code></td></tr>
+  </tbody>
+</table>

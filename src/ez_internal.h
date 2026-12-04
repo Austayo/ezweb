@@ -1,0 +1,261 @@
+/* Internal declarations shared by the ezweb sources and tests. Not part of the public API. */
+#ifndef EZ_INTERNAL_H
+#define EZ_INTERNAL_H
+
+#include "ez/ez.h"
+
+#include <llhttp.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#define EZ_MAX_HEADERS     64
+#define EZ_MAX_RES_HEADERS 32
+#define EZ_MAX_PARAMS      16
+#define EZ_MAX_SEGMENTS    32
+#define EZ_MAX_MOUNTS      16
+#define EZ_MAX_MIDDLEWARE  16
+#define EZ_MAX_ITEMS       8
+
+/* ---- Per-request memory: everything is freed at once when the request ends ---- */
+typedef struct ez_arena_chunk ez_arena_chunk;
+typedef struct ez_arena {
+    ez_arena_chunk *head;
+    size_t total; /* bytes held in chunks */
+    size_t limit;
+} ez_arena;
+
+void ez_arena_init(ez_arena *a, size_t limit);
+void *ez_arena_alloc(ez_arena *a, size_t n);
+char *ez_arena_strndup(ez_arena *a, const char *s, size_t n);
+void ez_arena_reset(ez_arena *a); /* frees everything but keeps one small chunk for reuse */
+void ez_arena_free(ez_arena *a);
+
+/* ---- Growable byte buffer with a hard size limit ---- */
+typedef struct ez_buf {
+    char *data;
+    size_t len, cap, max;
+} ez_buf;
+
+void ez_buf_init(ez_buf *b, size_t max);
+int ez_buf_reserve(ez_buf *b, size_t extra);
+int ez_buf_append(ez_buf *b, const void *p, size_t n);
+int ez_buf_puts(ez_buf *b, const char *s);
+int ez_buf_printf(ez_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+int ez_buf_vprintf(ez_buf *b, const char *fmt, va_list ap) __attribute__((format(printf, 2, 0)));
+void ez_buf_reset(ez_buf *b);
+void ez_buf_trim(ez_buf *b, size_t keep_cap); /* empties it, and frees the storage if over keep_cap */
+void ez_buf_free(ez_buf *b);
+
+/* ---- Text ---- */
+bool ez_str_eq_cstr(ez_str a, const char *b);
+bool ez_str_ieq_cstr(ez_str a, const char *b);
+/* Decodes %XX escapes from src into dst, which must hold len bytes. With plus_is_space, '+' becomes
+ * ' ' (query strings). Returns the decoded length, or -1 for a malformed escape. */
+ssize_t ez_percent_decode(const char *src, size_t len, char *dst, bool plus_is_space);
+int ez_html_escape(ez_buf *out, const char *s, size_t len);
+bool ez_is_token(const char *s, size_t len);       /* a valid header name */
+bool ez_is_field_value(const char *s, size_t len); /* no control characters except tab */
+
+/* ---- Logging ---- */
+enum { EZ_LOG_ERROR = 0, EZ_LOG_WARN, EZ_LOG_INFO, EZ_LOG_DEBUG };
+extern int ez_log_level;
+extern char ez_log_who[16]; /* "master", "w0", "w1", ... */
+void ez_log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* Copies s into out for a log line, replacing control characters, quotes and backslashes. */
+void ez_log_sanitize(char *out, size_t n, const char *s, size_t len);
+
+/* ---- Time ---- */
+uint64_t ez_now_ms(void); /* monotonic */
+uint64_t ez_now_us(void);
+
+/* ---- Configuration ---- */
+typedef struct ez_limits {
+    size_t max_header_bytes; /* request target plus header names and values */
+    size_t max_body_bytes;
+    size_t max_headers;      /* at most EZ_MAX_HEADERS */
+} ez_limits;
+
+typedef struct ez_config {
+    const char *bind;
+    const char *port;
+    unsigned workers;
+    const char *user;
+    unsigned max_conns; /* per worker */
+    ez_limits limits;
+    size_t max_response_bytes;
+    size_t request_memory; /* per-request arena limit */
+    unsigned header_timeout_ms;
+    unsigned body_timeout_ms;
+    unsigned keepalive_timeout_ms;
+    unsigned write_timeout_ms;
+    unsigned drain_timeout_ms;
+    unsigned max_requests_per_conn;
+    bool access_log;
+} ez_config;
+
+/* ---- HTTP request parsing (wraps llhttp) ---- */
+typedef struct ez_header {
+    ez_str name, value;
+} ez_header;
+
+typedef enum ez_parse_status {
+    EZ_PARSE_NEED_MORE = 0,
+    EZ_PARSE_DONE,              /* one complete request is ready */
+    EZ_PARSE_BAD_REQUEST,       /* 400 */
+    EZ_PARSE_HEADERS_TOO_LARGE, /* 431 */
+    EZ_PARSE_BODY_TOO_LARGE     /* 413 */
+} ez_parse_status;
+
+typedef struct ez_http_parser {
+    llhttp_t p;
+    ez_limits limits;
+    ez_buf head; /* request target, header names and values, in arrival order */
+    ez_buf body;
+    size_t url_off, url_len;
+    size_t name_off[EZ_MAX_HEADERS], name_len[EZ_MAX_HEADERS];
+    size_t value_off[EZ_MAX_HEADERS], value_len[EZ_MAX_HEADERS];
+    size_t nheaders;
+    int last;              /* which span callback ran last */
+    bool in_message;       /* bytes of a request have arrived */
+    bool headers_done;     /* all headers of the current request have arrived */
+    bool expect_continue;  /* the client is waiting for "100 Continue" before sending the body */
+    bool done;             /* a complete request is waiting */
+    ez_parse_status fail;  /* set when a limit is hit; NEED_MORE means none */
+} ez_http_parser;
+
+void ez_http_parser_init(ez_http_parser *hp, const ez_limits *limits);
+void ez_http_parser_free(ez_http_parser *hp);
+/* Feeds bytes. *consumed says how many were used: on DONE the rest belong to the next request. */
+ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t len, size_t *consumed);
+/* Fills req from the completed request; valid until ez_http_parser_next(). Returns false when the
+ * request target isn't a path ("http://host/...", "*", ...). */
+bool ez_http_parser_request(ez_http_parser *hp, ez_req *req);
+/* Gets ready for the next request on the same connection. */
+void ez_http_parser_next(ez_http_parser *hp);
+bool ez_http_parser_is_upgrade(const ez_http_parser *hp);
+
+/* ---- Request and response ---- */
+struct ez_req {
+    ez_method method;
+    ez_str method_name;
+    ez_str target, path, query, body;
+    ez_header headers[EZ_MAX_HEADERS];
+    size_t nheaders;
+    ez_str seg[EZ_MAX_SEGMENTS]; /* decoded path segments */
+    size_t nseg;
+    ez_header params[EZ_MAX_PARAMS];
+    size_t nparams;
+    size_t wild_start; /* first segment captured by a "*" route segment */
+    unsigned http_major, http_minor;
+    bool keep_alive;
+    ez_arena *arena;
+    struct {
+        const char *key;
+        void *value;
+    } items[EZ_MAX_ITEMS];
+    size_t nitems;
+};
+
+/* Splits req->path into decoded segments. Returns 0, 400 for a malformed escape, or 414 for too
+ * many segments. */
+int ez_req_split_path(ez_req *req);
+
+struct ez_res {
+    int status;
+    ez_header headers[EZ_MAX_RES_HEADERS];
+    size_t nheaders;
+    bool has_content_type;
+    ez_buf *body;
+    int file_fd; /* when >= 0 the body is this file */
+    off_t file_size;
+    bool close;      /* close the connection after this response */
+    bool failed;     /* a write went over the response size limit */
+    bool finished;   /* a redirect or error replaced the response; layouts are skipped */
+    bool error_page; /* the body is a standard error page the status page handler may replace */
+    size_t nkeep;    /* headers set by middleware before the handler ran; errors keep these */
+    ez_arena *arena;
+};
+
+void ez_res_init(ez_res *res, ez_buf *body, ez_arena *arena);
+/* Throws away the response so far (except the first nkeep headers) and replaces it with a
+ * plain-text error page. */
+void ez_res_reset_for_error(ez_res *res, int status);
+/* Sends an open file as the body. Takes ownership of fd. */
+void ez_res_file(ez_res *res, int fd, off_t size);
+/* Writes the status line and headers. http_minor decides how keep-alive is announced. */
+int ez_res_serialize_head(const ez_res *res, ez_buf *out, bool keep_alive, unsigned http_minor,
+                          const char *date);
+bool ez_status_has_body(int status);
+const char *ez_status_reason(int status);
+
+/* ---- Routing ---- */
+typedef struct ez_route_entry ez_route_entry;
+typedef struct ez_router {
+    ez_route_entry *routes;
+    size_t n, cap;
+} ez_router;
+
+typedef enum { EZ_ROUTE_FOUND, EZ_ROUTE_NOT_FOUND, EZ_ROUTE_METHOD_NOT_ALLOWED } ez_route_result;
+
+void ez_router_init(ez_router *r);
+void ez_router_free(ez_router *r);
+int ez_router_add(ez_router *r, ez_method m, const char *pattern, ez_handler fn, void *ctx);
+/* Matches a request (after ez_req_split_path). On FOUND sets *fn and *ctx and fills req->params.
+ * On METHOD_NOT_ALLOWED writes the Allow header value into allow. */
+ez_route_result ez_router_match(const ez_router *r, ez_req *req, ez_handler *fn, void **ctx,
+                                char *allow, size_t allow_n);
+
+/* ---- Static files ---- */
+/* Joins decoded segments into a path relative to the mount, refusing ".", "..", names starting
+ * with '.', empty segments in the middle, and segments containing '/', '\\' or NUL. A final empty
+ * segment (trailing slash) is allowed. Returns the length, or -1 when refused or too long. */
+ssize_t ez_static_rel_path(const ez_str *segs, size_t nseg, char *out, size_t n);
+const char *ez_mime_type(const char *path);
+
+typedef struct ez_static_mount {
+    int dirfd;
+} ez_static_mount;
+
+/* ---- Application ---- */
+struct ez_app {
+    ez_router router;
+    ez_static_mount *mounts[EZ_MAX_MOUNTS];
+    size_t nmounts;
+    struct {
+        ez_middleware fn;
+        void *ctx;
+    } middleware[EZ_MAX_MIDDLEWARE];
+    size_t nmiddleware;
+    ez_handler status_page;
+    void *status_page_ctx;
+};
+
+void ez_app_free(ez_app *app);
+
+/* ---- The request pipeline: middleware, then the handler ---- */
+typedef struct ez_pipeline {
+    const ez_app *app;
+    ez_req *req;
+    ez_res *res;
+    ez_route_result route;
+    ez_handler fn; /* when route is EZ_ROUTE_FOUND */
+    void *ctx;
+    const char *allow; /* when route is EZ_ROUTE_METHOD_NOT_ALLOWED */
+    bool handler_ran;
+} ez_pipeline;
+
+struct ez_next {
+    ez_pipeline *p;
+    size_t index; /* the middleware this step runs; nmiddleware means the handler */
+};
+
+/* Runs the middleware and handler for a routed request, turning failures into a 500 and letting
+ * the status page handler write error bodies. */
+void ez_pipeline_run(ez_pipeline *p);
+
+/* ---- Processes ---- */
+extern pid_t ez_master_pid;
+int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsigned idx);
+
+#endif

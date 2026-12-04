@@ -1,0 +1,4 @@
+GET /hello/w%C3%B6rld?q=a+b&x=%26 HTTP/1.1
+Host: x
+Accept: */*
+

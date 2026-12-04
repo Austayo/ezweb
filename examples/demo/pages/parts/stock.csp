@@ -1,0 +1,8 @@
+@params(int stock)
+@if (stock == 0) {
+<span class="stock out">Out of stock</span>
+} else if (stock < 5) {
+<span class="stock low">Only @stock left</span>
+} else {
+<span class="stock">In stock</span>
+}

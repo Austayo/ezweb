@@ -1,0 +1,46 @@
+@page "/products/:id"
+@layout layout
+@include <string.h>
+@include "store.h"
+@include "web.h"
+@{
+    ez_str id_text = EZ_LIT("");
+    ez_req_param(req, "id", &id_text);
+    long id = 0;
+    const product *p = demo_parse_uint(id_text, 1000000, &id) ? store_find(id) : NULL;
+    if (!p)
+        return ez_res_error(res, 404); /* the status page renders it, with the layout */
+    ez_view_set(view, "title", p->name);
+    char buf[32];
+    size_t shown = 0;
+}
+@section head {
+<meta name="description" content="@p->summary">
+}
+<p class="crumbs"><a href="/products">Products</a> › <a href="/products?category=@demo_url_encode_cstr(req, p->category)">@p->category</a></p>
+<div class="product">
+  <div class="art" aria-hidden="true">@(p->name[0])</div>
+  <div>
+    <h1>@p->name</h1>
+    <p class="lead">@p->summary</p>
+    <p class="buy big">@partial(parts/price, p->price_cents) <span class="unit">@p->unit</span></p>
+    <p>@partial(parts/stock, p->stock)</p>
+    <p><a class="button" href="/quote?add=@p->id">Add to a quote</a></p>
+    <dl class="facts">
+      <dt>Price excluding GST</dt><dd>@store_money(buf, p->price_cents)</dd>
+      <dt>GST</dt><dd>@store_money(buf, store_gst(p->price_cents))</dd>
+      <dt>Price including GST</dt><dd>@store_money(buf, p->price_cents + store_gst(p->price_cents))</dd>
+      <dt>Product number</dt><dd>@p->id</dd>
+    </dl>
+  </div>
+</div>
+
+<h2>More in @p->category</h2>
+<div class="cards">
+@for (size_t i = 0; i < store_nproducts && shown < 3; i++) {
+@if (&store_products[i] != p && strcmp(store_products[i].category, p->category) == 0) {
+@{ shown++; }
+@partial(parts/product_card, &store_products[i])
+}
+}
+</div>

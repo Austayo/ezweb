@@ -1,0 +1,14 @@
+@page "/about"
+@layout about/layout
+@{ ez_view_set(view, "title", "About this demo"); }
+<h1>About this demo</h1>
+<p class="lead">Bluegum Hardware is a small but complete web app written with ezweb, a web framework in C shaped like ASP.NET Core with Razor Pages.</p>
+<p>Everything you see comes from one native program. The pages are <code>.csp</code> files: HTML with C in it, compiled to C when the program is built. There's no interpreter, runtime or JavaScript, and every value a page writes is HTML-escaped unless the page says otherwise.</p>
+<ul class="cards links">
+  <li><a href="/about/features"><strong>Feature map</strong><span>Each framework feature, where to see it here, and the file that does it.</span></a></li>
+  <li><a href="/about/request"><strong>Request inspector</strong><span>What the server saw of your request, and which worker process answered.</span></a></li>
+  <li><a href="/about/errors"><strong>Error pages</strong><span>The custom 404 and 500 pages, and how errors flow.</span></a></li>
+</ul>
+<h2>What it doesn't do yet</h2>
+<p>There's no database: the catalogue is a table in C, and quotes aren't saved. Data storage, sign-in and HTTPS arrive in later ezweb milestones, so this demo is meant for a trusted network or your own machine.</p>
+<p>This page uses a <strong>nested layout</strong>: <code>pages/about/layout.csp</code> adds the side menu, and itself renders inside the site's <code>pages/layout.csp</code>.</p>
