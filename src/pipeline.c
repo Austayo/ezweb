@@ -42,6 +42,11 @@ static void run_handler(ez_pipeline *p)
         break;
     }
     int rc = p->fn(p->req, res, p->ctx);
+    if (p->deferred) {
+        if (rc < 0)
+            p->defer_failed = true;
+        return; /* the response is finished later, by ez_defer_done() */
+    }
     if (rc < 0 || res->failed) {
         if (res->failed)
             log_too_big(p->req);
@@ -68,16 +73,16 @@ int ez_call_next(ez_next *next)
     return 0;
 }
 
-void ez_pipeline_run(ez_pipeline *p)
+/* Turns failures into a 500 and lets the status page handler write the body of error responses. */
+static void finish(ez_pipeline *p)
 {
     ez_res *res = p->res;
-    ez_next start = { p, 0 };
-    int rc = ez_call_next(&start);
-    if (rc < 0 || res->failed) {
+    if (p->rc < 0 || p->defer_failed || res->failed) {
         if (res->failed)
             log_too_big(p->req);
         ez_res_error(res, 500);
     }
+    p->done = true;
 
     if (!res->error_page || !p->app->status_page || !ez_status_has_body(res->status))
         return;
@@ -86,10 +91,50 @@ void ez_pipeline_run(ez_pipeline *p)
     res->failed = false;
     res->finished = false;
     res->nkeep = res->nheaders; /* if the status page fails, keep what was there (e.g. Allow) */
-    rc = p->app->status_page(p->req, res, p->app->status_page_ctx);
+    int rc = p->app->status_page(p->req, res, p->app->status_page_ctx);
     if (rc < 0 || res->failed || res->status != status || res->file_fd >= 0) {
         ez_log(EZ_LOG_WARN, "status page handler failed for %d; sending the plain page", status);
         ez_res_reset_for_error(res, status);
     }
     res->error_page = false;
+}
+
+void ez_pipeline_run(ez_pipeline *p)
+{
+    p->req->pipeline = p;
+    ez_next start = { p, 0 };
+    p->rc = ez_call_next(&start);
+    p->returned = true;
+    if (p->deferred) {
+        /* The handler's own result no longer counts, but a failure in middleware still does. */
+        if (p->rc < 0)
+            p->defer_failed = true;
+        p->rc = 0;
+        return;
+    }
+    finish(p);
+}
+
+ez_defer *ez_res_defer(ez_req *req)
+{
+    ez_pipeline *p = req ? req->pipeline : NULL;
+    if (!p || p->deferred || p->returned || p->done)
+        return NULL;
+    p->deferred = true;
+    return (ez_defer *)p;
+}
+
+void ez_defer_done(ez_defer *defer, int rc)
+{
+    ez_pipeline *p = (ez_pipeline *)defer;
+    if (!p || !p->deferred)
+        return;
+    p->deferred = false;
+    if (rc < 0)
+        p->defer_failed = true;
+    if (!p->returned)
+        return; /* finished before the handler returned: ez_pipeline_run carries on as usual */
+    finish(p);
+    if (p->on_done)
+        p->on_done(p);
 }

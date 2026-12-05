@@ -66,6 +66,7 @@ add_library(ez STATIC
   src/static.c
   src/view.c
   src/pipeline.c
+  src/coro.c
   src/worker.c
   src/master.c)
 target_include_directories(ez PUBLIC include PRIVATE src)
@@ -134,6 +135,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
     target_include_directories(ez_bench PRIVATE src)
     target_link_libraries(ez_bench PRIVATE ez ez_flags PkgConfig::LLHTTP)
   endif()
+
+  # The run modes: a test app with waiting and deferred handlers, and the test that drives it.
+  add_executable(ez_async_app tests/async_app.c)
+  target_link_libraries(ez_async_app PRIVATE ez ez_flags)
+  add_executable(ez_async_test tests/async_test.c)
+  target_link_libraries(ez_async_test PRIVATE ez_flags)
+  add_test(NAME async COMMAND ez_async_test $<TARGET_FILE:ez_async_app>)
+  set_tests_properties(async PROPERTIES TIMEOUT 120)
 
   add_executable(ez_itest tests/itest.c)
   target_link_libraries(ez_itest PRIVATE ez_flags)

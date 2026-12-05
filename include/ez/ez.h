@@ -189,6 +189,53 @@ int ez_res_out_bool(ez_res *res, bool v);          /* "true" or "false" */
              ez_str: ez_res_raw_str, EZ_NUMERIC_WRITERS_)((res), (x))
 #endif
 
+/* ---- How requests run, and waiting ----
+ * Handlers and pages are ordinary functions that return when the response is ready. When one has
+ * to wait, for a database or another server, there are three ways to do it:
+ *
+ *   EZ_RUN_INLINE (the default): handlers run on the worker's own stack, and a call that waits
+ *     (ez_wait_fd(), a database query) blocks the whole worker until it's done. The other workers
+ *     carry on. Simple, and fine when waits are short, like queries on a local SQLite file.
+ *   EZ_RUN_COROUTINE: each request runs on a small stack of its own. A call that waits pauses
+ *     only that request; the worker serves other connections and picks it up again when the wait
+ *     is over. Handlers are written exactly as for EZ_RUN_INLINE.
+ *   Callbacks, in either mode: a handler calls ez_res_defer(), starts something, and returns; a
+ *     callback finishes the response later and calls ez_defer_done().
+ *
+ * stack_size is the size of each request's stack in coroutine mode; 0 means 256 KB. Only touched
+ * pages use memory. Running off the end of it crashes the worker (the master restarts it), so keep
+ * big arrays off the stack. Returns 0, or -1 for an unknown mode. */
+typedef enum ez_run_mode { EZ_RUN_INLINE = 0, EZ_RUN_COROUTINE } ez_run_mode;
+int ez_set_run_mode(ez_app *app, ez_run_mode mode, size_t stack_size);
+
+/* Events for ez_wait_fd() and ez_watch_fd(). */
+enum { EZ_IO_READ = 1, EZ_IO_WRITE = 2, EZ_IO_ERROR = 4 };
+
+/* Waits until fd is ready for events (EZ_IO_READ, EZ_IO_WRITE or both), or timeout_ms passes
+ * (-1: no limit). In coroutine mode only the calling request waits; otherwise the calling process
+ * blocks. Returns the events that are ready, possibly with EZ_IO_ERROR for a hang-up or error;
+ * 0 when the time ran out; -1 on failure. Database drivers use this, so they work in every mode. */
+int ez_wait_fd(int fd, int events, int timeout_ms);
+
+/* Calls fn from the worker's event loop whenever fd is ready for events, until ez_unwatch().
+ * For callback-style code; works in every run mode. Only in a worker: NULL during setup.
+ * The callback runs on the worker's own stack, so it must not wait. */
+typedef struct ez_watch ez_watch;
+typedef void (*ez_watch_fn)(ez_watch *watch, int events, void *ctx);
+ez_watch *ez_watch_fd(int fd, int events, ez_watch_fn fn, void *ctx);
+int ez_watch_events(ez_watch *watch, int events); /* changes what it waits for; 0 or -1 */
+void ez_unwatch(ez_watch *watch);                 /* safe from inside its own callback */
+
+/* Lets a handler finish its response later, from a callback. Call it in the handler, start the
+ * work, and return 0; the request and response stay valid until ez_defer_done(), which sends the
+ * response (rc < 0 sends 500 instead). Once deferred, the request ends only with ez_defer_done(),
+ * which must be called exactly once, and the handler's return value is ignored. Middleware code
+ * after ez_call_next() runs when the handler returns, before the response is finished. NULL if the
+ * request is already deferred or the handler has returned. */
+typedef struct ez_defer ez_defer;
+ez_defer *ez_res_defer(ez_req *req);
+void ez_defer_done(ez_defer *defer, int rc);
+
 /* ---- Views (used by .csp pages) ----
  * A view carries what a page hands to its layout: the rendered body, named sections and a few
  * string values such as the title. The fields are private; use the functions. */

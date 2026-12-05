@@ -950,6 +950,149 @@ static void test_response(void)
     ez_arena_free(&a);
 }
 
+/* ---- Coroutines ---- */
+
+static int coro_seq[16], coro_n;
+
+static void coro_steps(void *arg)
+{
+    int id = (int)(intptr_t)arg;
+    for (int i = 0; i < 3; i++) {
+        if (coro_n < 16)
+            coro_seq[coro_n++] = id * 10 + i;
+        ez_coro_yield();
+    }
+}
+
+static int coro_depth(int d)
+{
+    volatile char buf[512];
+    buf[0] = (char)d;
+    if (d == 0)
+        return 1;
+    int r = coro_depth(d - 1);
+    return r + (buf[0] == (char)d);
+}
+
+static void coro_deep(void *arg)
+{
+    int *out = arg;
+    *out = coro_depth(100);
+    ez_coro_yield();
+    *out += coro_depth(100);
+}
+
+static void coro_float(void *arg)
+{
+    double *out = arg;
+    double x = 1.0;
+    for (int i = 0; i < 10; i++) {
+        x = x * 1.5 + 0.25;
+        ez_coro_yield();
+    }
+    *out = x;
+}
+
+static void coro_self(void *arg)
+{
+    bool *ok = arg;
+    ez_coro *me = ez_coro_self();
+    *ok = me != NULL && ez_coro_arg(me) == arg && !ez_coro_resume(me); /* no resuming from inside */
+    ez_coro_yield();
+}
+
+static int coro_count;
+
+static void coro_counter(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 3; i++) {
+        coro_count++;
+        ez_coro_yield();
+    }
+}
+
+static void test_coroutines_with(const char *kind)
+{
+    if (!ez_coro_use(kind)) {
+        printf("  (no %s switch in this build or on this processor)\n", kind);
+        return;
+    }
+    CHECK(strcmp(ez_coro_switch_kind(), kind) == 0);
+
+    /* Two coroutines taking turns. */
+    coro_n = 0;
+    ez_coro *a = ez_coro_new(64 * 1024, coro_steps, (void *)(intptr_t)1);
+    ez_coro *b = ez_coro_new(64 * 1024, coro_steps, (void *)(intptr_t)2);
+    CHECK(a && b && ez_coro_self() == NULL);
+    for (int round = 0; round < 3 && a && b; round++) {
+        CHECK(!ez_coro_resume(a));
+        CHECK(!ez_coro_resume(b));
+    }
+    CHECK(ez_coro_resume(a) && ez_coro_resume(b));
+    CHECK(ez_coro_resume(a)); /* already finished: says so and does nothing */
+    static const int want[] = { 10, 20, 11, 21, 12, 22 };
+    CHECK(coro_n == 6 && memcmp(coro_seq, want, sizeof want) == 0);
+    ez_coro_free(a);
+    ez_coro_free(b);
+
+    /* Deep recursion on a coroutine's stack, across a switch. */
+    int depth = 0;
+    ez_coro *d = ez_coro_new(512 * 1024, coro_deep, &depth);
+    CHECK(d && !ez_coro_resume(d) && depth == 101);
+    CHECK(d && ez_coro_resume(d) && depth == 202);
+    ez_coro_free(d);
+
+    /* Floating-point work on both stacks at once. */
+    double fr = 0, mainx = 1.0, expect = 1.0;
+    for (int i = 0; i < 10; i++)
+        expect = expect * 1.5 + 0.25;
+    ez_coro *f = ez_coro_new(64 * 1024, coro_float, &fr);
+    while (f && !ez_coro_resume(f))
+        mainx = mainx * 1.5 + 0.25;
+    CHECK(f && fr == expect && mainx == expect);
+    ez_coro_free(f);
+
+    bool ok = false;
+    ez_coro *s = ez_coro_new(64 * 1024, coro_self, &ok);
+    CHECK(s && !ez_coro_resume(s) && ok);
+    CHECK(s && ez_coro_resume(s));
+    ez_coro_free(s);
+
+    /* Five hundred at once, round robin; then again, reusing the pooled stacks. */
+    enum { M = 500 };
+    static ez_coro *many[M];
+    for (int pass = 0; pass < 2; pass++) {
+        coro_count = 0;
+        int made = 0;
+        for (int i = 0; i < M; i++)
+            made += (many[i] = ez_coro_new(64 * 1024, coro_counter, NULL)) != NULL;
+        CHECK(made == M);
+        int finished = 0;
+        for (int round = 0; round < 4; round++)
+            for (int i = 0; i < M; i++)
+                if (many[i] && ez_coro_resume(many[i]) && round == 3)
+                    finished++;
+        CHECK(coro_count == 3 * M && finished == M);
+        for (int i = 0; i < M; i++)
+            ez_coro_free(many[i]);
+    }
+
+    /* One that never finishes can still be freed. */
+    coro_n = 0;
+    ez_coro *u = ez_coro_new(64 * 1024, coro_steps, (void *)(intptr_t)3);
+    CHECK(u && !ez_coro_resume(u) && coro_n == 1);
+    ez_coro_free(u);
+    ez_coro_pool_clear();
+}
+
+static void test_coroutines(void)
+{
+    test_coroutines_with("assembly");
+    test_coroutines_with("swapcontext");
+    CHECK(!ez_coro_use("nonsense"));
+}
+
 int main(void)
 {
     printf("scanning with %s\n", ez_scan_simd());
@@ -973,6 +1116,7 @@ int main(void)
     RUN(test_router);
     RUN(test_static_paths);
     RUN(test_response);
+    RUN(test_coroutines);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

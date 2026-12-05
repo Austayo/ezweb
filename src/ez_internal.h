@@ -165,7 +165,28 @@ bool ez_http_parser_request(ez_http_parser *hp, ez_req *req);
 void ez_http_parser_next(ez_http_parser *hp);
 bool ez_http_parser_is_upgrade(const ez_http_parser *hp);
 
+/* ---- Coroutines (coro.c) ---- */
+typedef struct ez_coro ez_coro;
+typedef void (*ez_coro_fn)(void *arg);
+/* A coroutine that will run fn(arg) on a stack of its own once resumed. NULL when out of memory. */
+ez_coro *ez_coro_new(size_t stack_size, ez_coro_fn fn, void *arg);
+/* Runs c until it yields or fn returns; only from the main stack. True once fn has returned. */
+bool ez_coro_resume(ez_coro *c);
+/* From inside a coroutine: goes back to the ez_coro_resume() that started this run. */
+void ez_coro_yield(void);
+ez_coro *ez_coro_self(void); /* the running coroutine, NULL on the main stack */
+void *ez_coro_arg(const ez_coro *c);
+/* Frees c, or keeps it for reuse if it finished. */
+void ez_coro_free(ez_coro *c);
+void ez_coro_pool_clear(void);
+/* "assembly" or "swapcontext": how this process switches stacks. */
+const char *ez_coro_switch_kind(void);
+/* Switches to "assembly" or "swapcontext", for tests. False, changing nothing, if this build or
+ * processor can't, or a coroutine is running. Coroutines made before must be finished and freed. */
+bool ez_coro_use(const char *kind);
+
 /* ---- Request and response ---- */
+typedef struct ez_pipeline ez_pipeline;
 struct ez_req {
     ez_method method;
     ez_str method_name;
@@ -185,6 +206,7 @@ struct ez_req {
         void *value;
     } items[EZ_MAX_ITEMS];
     size_t nitems;
+    ez_pipeline *pipeline; /* the pipeline running this request, for ez_res_defer() */
 };
 
 /* Splits req->path into decoded segments. Returns 0, 400 for a malformed escape, or 414 for too
@@ -259,12 +281,14 @@ struct ez_app {
     size_t nmiddleware;
     ez_handler status_page;
     void *status_page_ctx;
+    ez_run_mode run_mode;
+    size_t stack_size; /* per request, in coroutine mode */
 };
 
 void ez_app_free(ez_app *app);
 
 /* ---- The request pipeline: middleware, then the handler ---- */
-typedef struct ez_pipeline {
+struct ez_pipeline {
     const ez_app *app;
     ez_req *req;
     ez_res *res;
@@ -273,7 +297,15 @@ typedef struct ez_pipeline {
     void *ctx;
     const char *allow; /* when route is EZ_ROUTE_METHOD_NOT_ALLOWED */
     bool handler_ran;
-} ez_pipeline;
+    int rc;          /* what the middleware chain returned */
+    bool returned;   /* the middleware chain and handler have returned */
+    bool deferred;   /* ez_res_defer() was called and ez_defer_done() hasn't been yet */
+    bool defer_failed; /* the deferred work, or the handler that deferred it, failed */
+    bool done;       /* the response is complete */
+    /* Called when a deferred response completes after the pipeline returned. */
+    void (*on_done)(ez_pipeline *p);
+    void *owner;
+};
 
 struct ez_next {
     ez_pipeline *p;
@@ -281,11 +313,14 @@ struct ez_next {
 };
 
 /* Runs the middleware and handler for a routed request, turning failures into a 500 and letting
- * the status page handler write error bodies. */
+ * the status page handler write error bodies. When the handler deferred its response, p->done
+ * stays false until ez_defer_done(), which then finishes the response and calls p->on_done. */
 void ez_pipeline_run(ez_pipeline *p);
 
 /* ---- Processes ---- */
 extern pid_t ez_master_pid;
+/* True in a worker process, where ez_watch_fd() and coroutine waits are available. */
+bool ez_in_worker(void);
 int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsigned idx);
 
 #endif

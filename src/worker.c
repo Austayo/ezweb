@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <stddef.h>
@@ -28,10 +29,52 @@
 #define BODY_KEEP_BYTES (64 * 1024)
 #define SENDFILE_CHUNK  (1 << 20)
 
-enum conn_state { C_READING, C_WRITING, C_LINGER, C_CLOSED };
+/* C_HANDLING: a handler is waiting (coroutine mode) or has deferred its response. */
+enum conn_state { C_READING, C_HANDLING, C_WRITING, C_LINGER, C_CLOSED };
+
+/* What an epoll event belongs to. Every structure used as an epoll tag starts with its kind. */
+enum src_kind { SRC_LISTEN = 1, SRC_SIGNAL, SRC_CONN, SRC_WAITER, SRC_WATCH };
+
+struct conn;
+
+/* The request a connection is handling. It lives in the connection, because in coroutine mode
+ * and with deferred responses the handler outlives the call that started it. */
+typedef struct task {
+    ez_req req;
+    ez_res res;
+    ez_pipeline p;
+    char allow[96];
+    uint64_t t0;
+    bool force_close;
+    ez_coro *coro;           /* coroutine mode: the request's stack, until the handler returns */
+    struct conn *conn;
+    struct task *ready_next; /* finished deferred responses, waiting to be sent */
+    bool queued;
+} task;
+
+/* A coroutine waiting in ez_wait_fd(). It lives on that coroutine's stack. */
+typedef struct waiter {
+    int kind;
+    int fd;
+    int ready;         /* the result: EZ_IO_* bits, or 0 for a timeout */
+    uint64_t deadline; /* monotonic ms; 0 for none */
+    ez_coro *coro;
+    struct waiter *prev, *next;
+} waiter;
+
+struct ez_watch {
+    int kind;
+    int fd;
+    ez_watch_fn fn;
+    void *ctx;
+    bool dead;
+    struct ez_watch *dead_next;
+};
 
 typedef struct conn {
+    int kind;
     int fd;
+    bool registered;          /* in the epoll set (not while a handler waits) */
     enum conn_state state;
     uint32_t events;          /* what epoll is watching for */
     struct conn *prev, *next; /* live connections, for the timeout scan */
@@ -49,6 +92,7 @@ typedef struct conn {
     bool body_pending;
     int file_fd;
     off_t file_off, file_end;
+    task t;
     size_t in_len;
     char in[READ_BUF_SIZE]; /* bytes read but not yet parsed (pipelined requests) */
 } conn;
@@ -66,10 +110,21 @@ typedef struct worker {
     conn *dead;
     char date[64];
     time_t date_sec;
+    waiter *waiters;          /* coroutines in ez_wait_fd() */
+    task *ready_head, *ready_tail;
+    struct ez_watch *dead_watches;
 } worker;
 
-/* Distinct addresses used as epoll tags for the two non-connection file descriptors. */
-static char listen_tag, signal_tag;
+/* Epoll tags for the listening socket and the signalfd. */
+static int listen_tag = SRC_LISTEN, signal_tag = SRC_SIGNAL;
+
+/* The worker running in this process, for ez_wait_fd() and ez_watch_fd(). */
+static worker *the_worker;
+
+bool ez_in_worker(void)
+{
+    return the_worker != NULL;
+}
 
 static void process_input(worker *w, conn *c);
 
@@ -136,7 +191,9 @@ static void conn_close(worker *w, conn *c)
     if (c->state == C_CLOSED)
         return;
     c->state = C_CLOSED;
-    epoll_ctl(w->ep, EPOLL_CTL_DEL, c->fd, NULL);
+    if (c->registered)
+        epoll_ctl(w->ep, EPOLL_CTL_DEL, c->fd, NULL);
+    c->registered = false;
     close(c->fd);
     c->fd = -1;
     if (c->file_fd >= 0) {
@@ -156,23 +213,42 @@ static void free_dead(worker *w)
     while (w->dead) {
         conn *c = w->dead;
         w->dead = c->dead_next;
+        if (c->t.coro) /* only when stopping with a handler still waiting */
+            ez_coro_free(c->t.coro);
         ez_http_parser_free(&c->parser);
         ez_arena_free(&c->arena);
         ez_buf_free(&c->out);
         ez_buf_free(&c->body);
         free(c);
     }
+    while (w->dead_watches) {
+        struct ez_watch *x = w->dead_watches;
+        w->dead_watches = x->dead_next;
+        free(x);
+    }
 }
 
 static void set_events(worker *w, conn *c, uint32_t events)
 {
-    if (c->events == events)
+    if (c->registered && c->events == events)
         return;
     struct epoll_event e = { .events = events, .data.ptr = c };
-    if (epoll_ctl(w->ep, EPOLL_CTL_MOD, c->fd, &e) == 0)
+    if (epoll_ctl(w->ep, c->registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, c->fd, &e) == 0) {
         c->events = events;
-    else
+        c->registered = true;
+    } else {
         conn_close(w, c);
+    }
+}
+
+/* While a handler waits, the connection is out of the epoll set: its input stays in the kernel
+ * until the response is on its way, and a hang-up can't wake the loop over and over. */
+static void unregister_conn(worker *w, conn *c)
+{
+    if (!c->registered)
+        return;
+    epoll_ctl(w->ep, EPOLL_CTL_DEL, c->fd, NULL);
+    c->registered = false;
 }
 
 static void format_peer(const struct sockaddr_storage *ss, char *out, size_t n)
@@ -194,7 +270,9 @@ static conn *conn_new(worker *w, int fd, const struct sockaddr_storage *ss)
     if (!c)
         return NULL;
     memset(c, 0, offsetof(conn, in));
+    c->kind = SRC_CONN;
     c->fd = fd;
+    c->t.conn = c;
     c->file_fd = -1;
     c->state = C_READING;
     ez_http_parser_init(&c->parser, &w->cfg->limits);
@@ -210,6 +288,7 @@ static conn *conn_new(worker *w, int fd, const struct sockaddr_storage *ss)
         return NULL;
     }
     c->events = EPOLLIN;
+    c->registered = true;
     c->deadline = ez_now_ms() + w->cfg->header_timeout_ms;
     conn_list_add(w, c);
     w->nconns++;
@@ -391,74 +470,153 @@ static void log_access(const conn *c, const ez_req *req, const ez_res *res, long
            req->method_name.ptr ? req->method_name.ptr : "", target, res->status, bytes, ms);
 }
 
-static void handle_request(worker *w, conn *c)
+/* Sends the response a finished handler built. async: the handler finished after the call that
+ * started it returned, so pipelined requests behind it have to be picked up here. */
+static void complete_request(worker *w, conn *c, bool async)
 {
-    uint64_t t0 = ez_now_us();
-    ez_req req;
-    memset(&req, 0, sizeof req);
-    req.arena = &c->arena;
-    ez_res res;
-    ez_res_init(&res, &c->body, &c->arena);
-    bool force_close = false;
-
-    int err = 0;
-    if (!ez_http_parser_request(&c->parser, &req))
-        err = 400;
-    else if (req.http_major == 1 && req.http_minor >= 1 && !ez_req_header(&req, "Host", NULL))
-        err = 400; /* HTTP/1.1 requires Host */
-    else
-        err = ez_req_split_path(&req);
-
-    if (err) {
-        ez_res_reset_for_error(&res, err);
-        force_close = true;
-    } else {
-        /* Routing picks the handler; middleware and the handler then run in ez_pipeline_run. */
-        char allow[96];
-        ez_pipeline p = { .app = w->app, .req = &req, .res = &res, .allow = allow };
-        p.route = ez_router_match(&w->app->router, &req, &p.fn, &p.ctx, allow, sizeof allow);
-        ez_pipeline_run(&p);
-    }
+    task *t = &c->t;
+    ez_req *req = &t->req;
+    ez_res *res = &t->res;
 
     c->served++;
-    bool keep = req.keep_alive && !force_close && !res.close && !w->draining &&
+    bool keep = req->keep_alive && !t->force_close && !res->close && !w->draining &&
                 c->served < w->cfg->max_requests_per_conn && !ez_http_parser_is_upgrade(&c->parser);
-    bool head_only = req.method == EZ_HEAD;
-    bool has_body = ez_status_has_body(res.status) && !head_only;
+    bool head_only = req->method == EZ_HEAD;
+    bool has_body = ez_status_has_body(res->status) && !head_only;
 
     ez_buf_reset(&c->out);
     c->out_off = c->body_off = 0;
-    if (ez_res_serialize_head(&res, &c->out, keep, req.http_minor, http_date(w)) != 0) {
+    if (ez_res_serialize_head(res, &c->out, keep, req->http_minor, http_date(w)) != 0) {
         ez_buf_reset(&c->out);
-        ez_res_reset_for_error(&res, 500);
+        ez_res_reset_for_error(res, 500);
         has_body = !head_only;
-        if (ez_res_serialize_head(&res, &c->out, keep, req.http_minor, http_date(w)) != 0) {
+        if (ez_res_serialize_head(res, &c->out, keep, req->http_minor, http_date(w)) != 0) {
             conn_close(w, c);
             return;
         }
     }
 
     long long bytes = (long long)c->out.len;
-    c->body_pending = has_body && res.file_fd < 0;
+    c->body_pending = has_body && res->file_fd < 0;
     if (c->body_pending)
         bytes += (long long)c->body.len;
-    if (res.file_fd >= 0) {
+    if (res->file_fd >= 0) {
         if (has_body) {
-            c->file_fd = res.file_fd;
+            c->file_fd = res->file_fd;
             c->file_off = 0;
-            c->file_end = res.file_size;
-            bytes += (long long)res.file_size;
+            c->file_end = res->file_size;
+            bytes += (long long)res->file_size;
         } else {
-            close(res.file_fd);
+            close(res->file_fd);
         }
-        res.file_fd = -1;
+        res->file_fd = -1;
     }
     c->keep_alive = keep;
 
     if (w->cfg->access_log)
-        log_access(c, &req, &res, bytes, t0);
+        log_access(c, req, res, bytes, t->t0);
     ez_arena_reset(&c->arena);
     begin_response(w, c);
+    if (async && c->state == C_READING)
+        process_input(w, c);
+}
+
+static void run_pipeline(void *arg)
+{
+    task *t = arg;
+    ez_pipeline_run(&t->p);
+}
+
+/* ez_defer_done() finished a response after its handler had returned: send it from the loop. */
+static void pipeline_done(ez_pipeline *p)
+{
+    task *t = p->owner;
+    worker *w = the_worker;
+    if (!t || !w || t->queued)
+        return;
+    t->queued = true;
+    t->ready_next = NULL;
+    if (w->ready_tail)
+        w->ready_tail->ready_next = t;
+    else
+        w->ready_head = t;
+    w->ready_tail = t;
+}
+
+static void run_ready(worker *w)
+{
+    while (w->ready_head) {
+        task *t = w->ready_head;
+        w->ready_head = t->ready_next;
+        if (!w->ready_head)
+            w->ready_tail = NULL;
+        t->queued = false;
+        if (t->coro || t->conn->state != C_HANDLING)
+            continue; /* its coroutine is still unwinding; resume_task() sends it */
+        complete_request(w, t->conn, true);
+    }
+}
+
+/* Carries on with a request whose coroutine was waiting. */
+static void resume_task(worker *w, task *t)
+{
+    if (!ez_coro_resume(t->coro))
+        return; /* waiting again */
+    ez_coro_free(t->coro);
+    t->coro = NULL;
+    if (t->p.done)
+        complete_request(w, t->conn, true);
+    /* else the handler deferred its response: ez_defer_done() sends it */
+}
+
+static void handle_request(worker *w, conn *c)
+{
+    task *t = &c->t;
+    ez_req *req = &t->req;
+    memset(req, 0, sizeof *req);
+    req->arena = &c->arena;
+    ez_res_init(&t->res, &c->body, &c->arena);
+    t->t0 = ez_now_us();
+    t->force_close = false;
+    t->coro = NULL;
+
+    int err = 0;
+    if (!ez_http_parser_request(&c->parser, req))
+        err = 400;
+    else if (req->http_major == 1 && req->http_minor >= 1 && !ez_req_header(req, "Host", NULL))
+        err = 400; /* HTTP/1.1 requires Host */
+    else
+        err = ez_req_split_path(req);
+
+    if (err) {
+        ez_res_reset_for_error(&t->res, err);
+        t->force_close = true;
+        complete_request(w, c, false);
+        return;
+    }
+
+    /* Routing picks the handler; middleware and the handler then run in ez_pipeline_run. */
+    t->p = (ez_pipeline){ .app = w->app, .req = req, .res = &t->res, .allow = t->allow,
+                          .on_done = pipeline_done, .owner = t };
+    t->p.route = ez_router_match(&w->app->router, req, &t->p.fn, &t->p.ctx, t->allow, sizeof t->allow);
+    if (w->app->run_mode == EZ_RUN_COROUTINE) {
+        t->coro = ez_coro_new(w->app->stack_size, run_pipeline, t);
+        if (!t->coro) {
+            ez_log(EZ_LOG_WARN, "no memory for a request stack; running the request inline");
+            ez_pipeline_run(&t->p);
+        } else if (ez_coro_resume(t->coro)) {
+            ez_coro_free(t->coro);
+            t->coro = NULL;
+        }
+    } else {
+        ez_pipeline_run(&t->p);
+    }
+    if (t->coro || !t->p.done) {
+        c->state = C_HANDLING;
+        unregister_conn(w, c);
+        return;
+    }
+    complete_request(w, c, false);
 }
 
 /* Parses whatever input is buffered and answers each complete request in turn. */
@@ -556,9 +714,150 @@ static void conn_event(worker *w, conn *c, uint32_t events)
         if (events & (EPOLLIN | EPOLLHUP))
             linger_read(w, c);
         break;
+    case C_HANDLING:
     case C_CLOSED:
         break;
     }
+}
+
+/* ---- Waiting on file descriptors ---- */
+
+static uint32_t to_epoll(int events)
+{
+    return ((events & EZ_IO_READ) ? EPOLLIN : 0u) | ((events & EZ_IO_WRITE) ? EPOLLOUT : 0u);
+}
+
+static int from_epoll(uint32_t ev)
+{
+    return ((ev & EPOLLIN) ? EZ_IO_READ : 0) | ((ev & EPOLLOUT) ? EZ_IO_WRITE : 0) |
+           ((ev & (EPOLLERR | EPOLLHUP)) ? EZ_IO_ERROR : 0);
+}
+
+static void waiter_remove(worker *w, waiter *wt)
+{
+    if (wt->prev)
+        wt->prev->next = wt->next;
+    else
+        w->waiters = wt->next;
+    if (wt->next)
+        wt->next->prev = wt->prev;
+    wt->prev = wt->next = NULL;
+}
+
+static void wake_waiter(worker *w, waiter *wt, int ready)
+{
+    epoll_ctl(w->ep, EPOLL_CTL_DEL, wt->fd, NULL);
+    waiter_remove(w, wt);
+    wt->ready = ready;
+    /* wt is on the coroutine's stack: don't touch it after this. */
+    resume_task(w, ez_coro_arg(wt->coro));
+}
+
+static void check_waiters(worker *w, uint64_t now)
+{
+    waiter *wt = w->waiters;
+    while (wt) {
+        waiter *next = wt->next;
+        if (wt->deadline && now >= wt->deadline)
+            wake_waiter(w, wt, 0);
+        wt = next;
+    }
+}
+
+/* How long epoll_wait may sleep before the next waiter's deadline or the next tick. */
+static int wait_timeout(const worker *w, uint64_t now, uint64_t next_tick)
+{
+    uint64_t until = next_tick;
+    for (const waiter *wt = w->waiters; wt; wt = wt->next)
+        if (wt->deadline && wt->deadline < until)
+            until = wt->deadline;
+    return until > now ? (int)(until - now) : 0;
+}
+
+int ez_wait_fd(int fd, int events, int timeout_ms)
+{
+    if (fd < 0 || !(events & (EZ_IO_READ | EZ_IO_WRITE))) {
+        errno = EINVAL;
+        return -1;
+    }
+    worker *w = the_worker;
+    ez_coro *self = ez_coro_self();
+    if (w && self) {
+        waiter wt = { .kind = SRC_WAITER, .fd = fd, .coro = self };
+        struct epoll_event e = { .events = to_epoll(events), .data.ptr = &wt };
+        if (epoll_ctl(w->ep, EPOLL_CTL_ADD, fd, &e) != 0)
+            return -1;
+        wt.deadline = timeout_ms >= 0 ? ez_now_ms() + (uint64_t)timeout_ms : 0;
+        if (timeout_ms == 0)
+            wt.deadline = 1; /* already passed: the next look at the deadlines wakes it */
+        wt.next = w->waiters;
+        if (w->waiters)
+            w->waiters->prev = &wt;
+        w->waiters = &wt;
+        ez_coro_yield();
+        return wt.ready;
+    }
+
+    struct pollfd pfd = { .fd = fd, .events = (short)(((events & EZ_IO_READ) ? POLLIN : 0) |
+                                                      ((events & EZ_IO_WRITE) ? POLLOUT : 0)) };
+    uint64_t deadline = timeout_ms >= 0 ? ez_now_ms() + (uint64_t)timeout_ms : 0;
+    for (;;) {
+        int left = -1;
+        if (timeout_ms >= 0) {
+            uint64_t now = ez_now_ms();
+            left = deadline > now ? (int)(deadline - now) : 0;
+        }
+        int n = poll(&pfd, 1, left);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            return 0;
+        return ((pfd.revents & POLLIN) ? EZ_IO_READ : 0) | ((pfd.revents & POLLOUT) ? EZ_IO_WRITE : 0) |
+               ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) ? EZ_IO_ERROR : 0);
+    }
+}
+
+ez_watch *ez_watch_fd(int fd, int events, ez_watch_fn fn, void *ctx)
+{
+    worker *w = the_worker;
+    if (!w || fd < 0 || !fn)
+        return NULL;
+    ez_watch *x = calloc(1, sizeof *x);
+    if (!x)
+        return NULL;
+    x->kind = SRC_WATCH;
+    x->fd = fd;
+    x->fn = fn;
+    x->ctx = ctx;
+    struct epoll_event e = { .events = to_epoll(events), .data.ptr = x };
+    if (epoll_ctl(w->ep, EPOLL_CTL_ADD, fd, &e) != 0) {
+        free(x);
+        return NULL;
+    }
+    return x;
+}
+
+int ez_watch_events(ez_watch *x, int events)
+{
+    worker *w = the_worker;
+    if (!w || !x || x->dead)
+        return -1;
+    struct epoll_event e = { .events = to_epoll(events), .data.ptr = x };
+    return epoll_ctl(w->ep, EPOLL_CTL_MOD, x->fd, &e) == 0 ? 0 : -1;
+}
+
+void ez_unwatch(ez_watch *x)
+{
+    worker *w = the_worker;
+    if (!w || !x || x->dead)
+        return;
+    epoll_ctl(w->ep, EPOLL_CTL_DEL, x->fd, NULL);
+    x->dead = true;
+    /* Freed after the current batch of events, which may still mention it. */
+    x->dead_next = w->dead_watches;
+    w->dead_watches = x;
 }
 
 static void check_timeouts(worker *w, uint64_t now)
@@ -566,7 +865,7 @@ static void check_timeouts(worker *w, uint64_t now)
     conn *c = w->conns;
     while (c) {
         conn *next = c->next;
-        if (now >= c->deadline) {
+        if (now >= c->deadline && c->state != C_HANDLING) {
             if (c->state == C_READING && c->parser.in_message)
                 ez_log(EZ_LOG_DEBUG, "%s: request timed out", c->peer);
             conn_close(w, c);
@@ -621,6 +920,7 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
     w.app = app;
     w.lfd = listen_fd;
     snprintf(ez_log_who, sizeof ez_log_who, "w%u", idx);
+    the_worker = &w;
 
     /* Stop if the master goes away, including if it already went before prctl() ran. */
     prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -645,8 +945,7 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
     uint64_t next_tick = ez_now_ms() + TICK_MS;
     for (;;) {
         uint64_t now = ez_now_ms();
-        int timeout = next_tick > now ? (int)(next_tick - now) : 0;
-        int n = epoll_wait(w.ep, events, MAX_EVENTS, timeout);
+        int n = epoll_wait(w.ep, events, MAX_EVENTS, wait_timeout(&w, now, next_tick));
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -655,16 +954,27 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
         }
         for (int i = 0; i < n; i++) {
             void *tag = events[i].data.ptr;
-            if (tag == &listen_tag)
-                accept_ready(&w);
-            else if (tag == &signal_tag)
-                handle_signals(&w);
-            else
-                conn_event(&w, (conn *)tag, events[i].events);
+            switch (*(const int *)tag) {
+            case SRC_LISTEN: accept_ready(&w); break;
+            case SRC_SIGNAL: handle_signals(&w); break;
+            case SRC_CONN: conn_event(&w, (conn *)tag, events[i].events); break;
+            case SRC_WAITER: wake_waiter(&w, (waiter *)tag, from_epoll(events[i].events)); break;
+            case SRC_WATCH: {
+                ez_watch *x = tag;
+                if (!x->dead)
+                    x->fn(x, from_epoll(events[i].events), x->ctx);
+                break;
+            }
+            }
+            run_ready(&w);
+        }
+        now = ez_now_ms();
+        if (w.waiters) {
+            check_waiters(&w, now);
+            run_ready(&w);
         }
         free_dead(&w);
 
-        now = ez_now_ms();
         if (now >= next_tick) {
             check_timeouts(&w, now);
             resume_accept(&w);
@@ -678,8 +988,10 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
     while (w.conns)
         conn_close(&w, w.conns);
     free_dead(&w);
+    ez_coro_pool_clear();
     close(w.sfd);
     close(w.ep);
+    the_worker = NULL;
     ez_log(EZ_LOG_INFO, "stopped");
     return 0;
 }

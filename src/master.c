@@ -39,6 +39,17 @@ int ez_route(ez_app *app, ez_method method, const char *pattern, ez_handler fn, 
     return rc;
 }
 
+int ez_set_run_mode(ez_app *app, ez_run_mode mode, size_t stack_size)
+{
+    if (!app || (mode != EZ_RUN_INLINE && mode != EZ_RUN_COROUTINE))
+        return -1;
+    if (stack_size > 64u * 1024 * 1024)
+        return -1;
+    app->run_mode = mode;
+    app->stack_size = stack_size ? stack_size : 256 * 1024;
+    return 0;
+}
+
 void ez_app_free(ez_app *app)
 {
     ez_router_free(&app->router);
@@ -341,6 +352,7 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     ez_app app;
     memset(&app, 0, sizeof app);
     ez_router_init(&app.router);
+    app.stack_size = 256 * 1024;
     if (setup && setup(&app) != 0) {
         ez_log(EZ_LOG_ERROR, "application setup failed");
         ez_app_free(&app);
