@@ -271,6 +271,11 @@ void *ez_req_alloc(ez_req *req, size_t size)
     return ez_arena_alloc(req->arena, size);
 }
 
+char *ez_req_strdup(ez_req *req, ez_str s)
+{
+    return ez_arena_strndup(req->arena, s.len ? s.ptr : "", s.len);
+}
+
 int ez_req_split_path(ez_req *req)
 {
     req->nseg = 0;

@@ -6,9 +6,11 @@
  *   DOCS_WWW   the static file directory (default "www", relative to where it's started)
  *
  * The pages are .csp files in pages/, compiled into this program at build time. This file adds
- * the two pieces of middleware, the theme switcher and the static files. */
+ * the two pieces of middleware, the theme switcher and the static files, and sandboxes the
+ * workers. */
 #include "site.h"
 
+#include <ez/sandbox.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,14 +68,8 @@ static int set_theme(ez_req *req, ez_res *res, void *ctx)
         return -1;
 
     const char *to = "/";
-    if (ez_req_form(req, "back", &back) && safe_back(back)) {
-        char *copy = ez_req_alloc(req, back.len + 1);
-        if (!copy)
-            return -1;
-        memcpy(copy, back.ptr, back.len);
-        copy[back.len] = '\0';
-        to = copy;
-    }
+    if (ez_req_form(req, "back", &back) && safe_back(back) && !(to = ez_req_strdup(req, back)))
+        return -1;
     return ez_res_redirect(res, 303, to);
 }
 
@@ -85,7 +81,8 @@ static int setup(ez_app *app)
     if (ez_use(app, security_headers, NULL) != 0 || ez_use(app, theme, NULL) != 0 ||
         ez_route(app, EZ_POST, "/theme", set_theme, NULL) != 0 || docs_pages_register(app, NULL) != 0)
         return -1;
-    return ez_static(app, "/static", www);
+    /* The site only reads its static folder, which the sandbox allows by itself. */
+    return ez_static(app, "/static", www) != 0 || ez_sandbox(app) != 0 ? -1 : 0;
 }
 
 int main(int argc, char **argv)

@@ -84,7 +84,7 @@ ez_status_pages(app, errors, NULL);</code></pre>
     <tr><td><code>path</code></td><td><code>"/"</code></td><td>Which paths the browser sends it to.</td></tr>
     <tr><td><code>domain</code></td><td>none</td><td>Without one, only this exact host gets the cookie, which is the safer choice.</td></tr>
     <tr><td><code>max_age</code></td><td><code>0</code></td><td>Seconds to keep it. 0 means until the browser closes; -1 deletes it.</td></tr>
-    <tr><td><code>secure</code></td><td>false</td><td>Only sent over HTTPS. Turn it on once HTTPS is available (milestone 4).</td></tr>
+    <tr><td><code>secure</code></td><td>false</td><td>Only sent over HTTPS. Turn it on behind an HTTPS reverse proxy, and once ezweb has HTTPS itself.</td></tr>
     <tr><td><code>allow_script</code></td><td>false</td><td>Off means <code>HttpOnly</code>: page scripts can't read it, so injected scripts can't steal it.</td></tr>
     <tr><td><code>same_site</code></td><td><code>"Lax"</code></td><td><code>"Lax"</code>, <code>"Strict"</code> or <code>"None"</code>. <code>"None"</code> needs <code>secure</code>.</td></tr>
   </tbody>

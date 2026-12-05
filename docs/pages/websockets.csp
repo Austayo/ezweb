@@ -1,0 +1,85 @@
+@page "/websockets"
+@layout layout
+<p>A WebSocket keeps a connection open so the server and the page can send each other messages at any time: live order boards, chat, progress bars. ezweb speaks RFC 6455 itself, in <code>&lt;ez/websocket.h&gt;</code>, with nothing to install.</p>
+
+<h2 id="accept">Accepting a connection</h2>
+<p>A WebSocket starts as an ordinary GET request. The handler turns it over with <code>ez_ws_accept()</code>, and from then on the connection belongs to the callbacks you give it:</p>
+<pre><code><span class="k">#include</span> &lt;ez/websocket.h&gt;
+
+<span class="k">static void</span> on_message(ez_ws *ws, <span class="k">const char</span> *data, size_t len, bool text)
+{
+    ez_ws_send(ws, data, len, text);              <span class="c">/* echo it back */</span>
+}
+
+<span class="k">static const</span> ez_ws_events echo = { .message = on_message };
+
+<span class="k">static int</span> echo_route(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    <span class="k">return</span> ez_ws_accept(req, res, &amp;echo, NULL);
+}
+
+<span class="c">/* in setup: */</span>
+ez_route(app, EZ_GET, "/echo", echo_route, NULL);</code></pre>
+<pre><code><span class="k">const</span> ws = <span class="k">new</span> WebSocket(`ws://${location.host}/echo`);
+ws.onmessage = e =&gt; console.log(e.data);
+ws.onopen = () =&gt; ws.send("hello");</code></pre>
+<ul>
+  <li>A request that isn't a valid handshake gets 400 (426 for a protocol version other than 13), and one from another site's page gets 403. <code>ez_ws_accept()</code> returns 0 either way, so the handler can simply return it.</li>
+  <li>Before accepting, the handler can do anything an ordinary handler does: check <code>ez_user(req)</code>, read the query string, or refuse with <code>ez_res_error()</code>. Paths covered by <code>ez_protect()</code> are protected for WebSockets too.</li>
+  <li>The <code>ctx</code> passed to <code>ez_ws_accept()</code> is the connection's own pointer, read with <code>ez_ws_ctx()</code> and changed with <code>ez_ws_set_ctx()</code>. <code>ez_ws_client_ip()</code> is the client's address.</li>
+</ul>
+
+<h2 id="events">The callbacks</h2>
+<table>
+  <thead><tr><th>Field of <code>ez_ws_events</code></th><th>When</th></tr></thead>
+  <tbody>
+    <tr><td><code>open(ws)</code></td><td>Once the connection is open. A good place to subscribe it to topics, or send the current state.</td></tr>
+    <tr><td><code>message(ws, data, len, text)</code></td><td>A whole message, put back together from its frames. Text messages have been checked to be UTF-8. <code>data</code> is valid during the call.</td></tr>
+    <tr><td><code>close(ws, code)</code></td><td>When the connection has gone: 1000 for a normal close, 1001 when the other side is going away, 1006 when it was lost without a closing handshake. <code>ws</code> is freed afterwards.</td></tr>
+    <tr><td><code>protocol</code></td><td>A subprotocol to agree on, when the page offers it (<code>new WebSocket(url, "chat.v1")</code>). <code>ez_ws_protocol()</code> says whether it was.</td></tr>
+    <tr><td><code>any_origin</code></td><td>Accept pages from other sites. Off by default (see below).</td></tr>
+  </tbody>
+</table>
+<p>Callbacks run like handlers. A client's messages are delivered one at a time, in order. In <a href="/run-modes">coroutine mode</a>, <code>open</code> and <code>message</code> run on stacks of their own and may wait for a database query or <code>ez_wait_fd()</code>; meanwhile the worker serves everyone else, and that client's next message waits its turn. <code>close</code> runs on the worker's own stack, so it must not wait.</p>
+
+<h2 id="send">Sending, and closing</h2>
+<ul>
+  <li><code>ez_ws_send(ws, data, len, text)</code> and <code>ez_ws_send_text(ws, "...")</code> queue a message and return straight away, so they never wait and are safe anywhere in the worker: in another connection's callback, or an ordinary HTTP handler.</li>
+  <li><code>ez_ws_close(ws, code, reason)</code> starts the closing handshake; <code>close</code> runs once the connection is gone.</li>
+  <li><code>ez_ws_each(fn, arg)</code> calls <code>fn</code> for every open WebSocket in this worker.</li>
+</ul>
+
+<h2 id="topics">Topics, and every worker</h2>
+<p>Each worker is a separate process with its own connections, so <code>ez_ws_each()</code> only reaches a share of the clients. To reach all of them, subscribe connections to topics and publish to a topic:</p>
+<pre><code><span class="k">static void</span> board_open(ez_ws *ws)
+{
+    ez_ws_subscribe(ws, "orders");
+}
+
+<span class="k">static int</span> add_order(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    ...                                            <span class="c">/* save it */</span>
+    ez_ws_publish("orders", "changed", 7, true);   <span class="c">/* every page showing the board, on every worker */</span>
+    <span class="k">return</span> ez_res_redirect(res, 303, "/orders");
+}</code></pre>
+<ul>
+  <li>Topic names are up to 63 bytes, and a connection can be in up to 8. <code>ez_ws_unsubscribe()</code> takes it out of one; closing takes it out of all.</li>
+  <li><code>ez_ws_publish()</code> works from any handler, callback or the master, and messages arrive in the order they were published. A message may be up to 64 KB.</li>
+  <li>Published messages go through a 1 MiB ring of memory shared by the workers, and each worker is woken to deliver them. A worker that falls more than the whole ring behind skips what it missed and logs a warning.</li>
+</ul>
+
+<h2 id="limits">Limits and timeouts</h2>
+<table>
+  <thead><tr><th></th><th>Limit</th></tr></thead>
+  <tbody>
+    <tr><td>A message from the client</td><td><code>--max-body-bytes</code> (1 MiB by default). A bigger one closes the connection with 1009.</td></tr>
+    <tr><td>Messages queued for one client</td><td>16 MiB, the same limit as a response. Past it, <code>ez_ws_send()</code> returns -1: the client has fallen too far behind.</td></tr>
+    <tr><td>A quiet connection</td><td>Pinged after 30 seconds without hearing from the client, and dropped after 75.</td></tr>
+    <tr><td>The closing handshake</td><td>The client has 5 seconds to answer a close.</td></tr>
+    <tr><td>Server shutdown</td><td>Open WebSockets are closed with 1001 ("going away"), so pages can reconnect to the next server.</td></tr>
+  </tbody>
+</table>
+<p>Each open WebSocket counts towards <code>--max-conns</code>.</p>
+
+<h2 id="origin">Other sites</h2>
+<p>Browsers send cookies with a WebSocket handshake from any site, and the same-origin rules that protect ordinary requests don't apply to WebSockets. Without a check, another site's page could open a WebSocket to your server and talk to it as the signed-in user. So <code>ez_ws_accept()</code> refuses a handshake whose <code>Origin</code> header names a different site than the request's <code>Host</code>, with 403. Set <code>any_origin</code> only for a WebSocket that is public anyway and doesn't depend on who is signed in.</p>

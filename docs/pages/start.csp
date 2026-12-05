@@ -8,7 +8,16 @@
 </ul>
 <p>On Debian 13 (including under WSL2) that is:</p>
 <pre><code>sudo apt install build-essential cmake ninja-build clang</code></pre>
-<p>ezweb needs no other libraries. Only the parser comparison fuzzer and the benchmark (see <a href="/testing#fuzz">Testing</a>) use one, llhttp; add <code>pkg-config libllhttp-dev</code> to that line if you want them.</p>
+<p>The core of ezweb needs no other libraries. Add-ons that wrap other software are built only when it's installed, so add what you want to that line:</p>
+<table>
+  <thead><tr><th>Add</th><th>For</th></tr></thead>
+  <tbody>
+    <tr><td><code>libsqlite3-dev</code></td><td>The SQLite add-on and <code>ez_sqlc</code> (see <a href="/databases">Databases</a>)</td></tr>
+    <tr><td><code>libsodium-dev</code></td><td>The password hashing add-on (see <a href="/security#passwords">Security</a>)</td></tr>
+    <tr><td><code>pkg-config libllhttp-dev</code></td><td>The parser comparison fuzzer and the benchmark (see <a href="/testing#fuzz">Testing</a>)</td></tr>
+  </tbody>
+</table>
+<p>The PostgreSQL add-on needs nothing extra.</p>
 <p>On Windows, install Debian first from an administrator PowerShell with <code>wsl --install -d Debian</code>, then run everything on this page inside it. Keep the source on the Linux side or under <code>/mnt/</code>; both work, though builds are faster on the Linux side.</p>
 
 <h2 id="build">Build and test ezweb</h2>

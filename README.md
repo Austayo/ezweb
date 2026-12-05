@@ -7,10 +7,12 @@ working name.
 ezweb is **source-available** under the Apache License 2.0 with the Commons Clause: you may use,
 change and share it, but not sell it. See [Licence](#licence).
 
-Status: **milestone 2 of 6**. Milestone 1 was the HTTP server core: processes, connections,
-parsing, routing, static files and limits. Milestone 2 added Razor-style pages compiled to C,
-layouts, middleware, error pages, forms and cookies. The database layer and security features
-are still to come (see the roadmap below).
+Status: milestones 1 to 3 are done, and most of 4 to 6. Built: the HTTP server core, Razor-style
+pages compiled to C, three run modes (inline, coroutines, callbacks), databases (SQLite and
+PostgreSQL add-ons, typed queries, migrations), sessions, sign-in, CSRF, rate limits, Argon2id
+passwords, WebSockets, sandboxed workers and a dev mode that reloads the browser. Still to come:
+HTTPS, WebAssembly extensions, a reverse proxy and the ASP.NET Core benchmark (see the roadmap
+below).
 
 The full documentation is in [docs/](docs), a site that is itself an ezweb app: build and run
 it to read it (see [docs/README.md](docs/README.md)). [examples/demo](examples/demo) is a
@@ -33,6 +35,26 @@ complete example app.
   middleware to pages, redirects (`ez_res_redirect`), error responses (`ez_res_error`) through
   an app-wide status page, `Set-Cookie` with safe defaults (`HttpOnly`, `SameSite=Lax`), and
   typed writers (`ez_res_out`).
+- **Run modes**: handlers wait inline by default; in coroutine mode
+  (`ez_set_run_mode(app, EZ_RUN_COROUTINE, 0)`) the same code pauses only the waiting request,
+  with no `async`/`await`. Callback style (`ez_res_defer`, `ez_watch_fd`) works in both.
+- **Databases** (`<ez/db.h>`): pools, `$1` parameters, transactions, migrations, a per-query
+  timeout, and the same code in every run mode. Drivers are add-on libraries:
+  - `ez_sqlite`: SQLite in WAL mode, with each connection on its own thread in coroutine mode;
+  - `ez_pg`: PostgreSQL over its wire protocol, with no libpq and no threads; SCRAM logins.
+  - `ez_sqlc` turns named queries in `.sql` files into typed C functions, checked against the
+    schema at build time.
+- **Security** (`<ez/security.h>`): sessions shared by every worker, sign-in and roles,
+  `ez_protect` for paths, CSRF tokens and same-site checks, rate limits per client or per key,
+  and `--trust-proxy`. The `ez_password` add-on hashes with Argon2id (libsodium) on a thread of
+  its own.
+- **WebSockets** (`<ez/websocket.h>`): RFC 6455, with topics that reach clients on every worker
+  through shared memory, origin checks, and callbacks that may wait in coroutine mode.
+- **Sandboxed workers** (`ez_sandbox`): a seccomp filter (no `execve`, no new processes, no
+  `ptrace`, mounts or namespaces) and Landlock limiting files to what the app allows.
+- **Dev mode** (`--dev`): the server restarts in place when the program is rebuilt, keeping the
+  port open, and pages in the browser reload themselves; static file changes reload them
+  straight away.
 
 - **Processes**
   - A master process starts one worker per CPU core. All workers share the listening socket, so
@@ -73,7 +95,8 @@ complete example app.
 - **Logging**: one access-log line per request, with control characters stripped so log lines
   can't be forged.
 
-ezweb has no third-party dependencies. Its HTTP parser is its own: it reads RFC 9112 strictly
+The core has no third-party dependencies; add-ons that wrap other software (SQLite, libsodium)
+are separate libraries, built only when that software is installed. Its HTTP parser is its own: it reads RFC 9112 strictly
 and refuses anything another server or proxy might read differently, which is how request
 smuggling works. It checks the longest parts of each request 16 or 32 bytes at a time, with
 SSE2 or AVX2 on x86-64 and NEON on 64-bit Arm, and is fuzzed side by side against
@@ -101,8 +124,15 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug
 Warnings are errors in every preset. Configure with `-DEZ_WERROR=OFF` to turn that off.
 `-DEZ_SIMD=OFF` builds the byte scanning in plain C only, without SSE2, AVX2 or NEON.
 
-The parser comparison fuzzer and the benchmark also need llhttp, which ezweb itself doesn't
-use: `sudo apt install pkg-config libllhttp-dev`. Without it, they are skipped.
+Optional software, each skipped (with a message) when it isn't installed:
+
+| Install                         | Builds                                                    |
+|---------------------------------|-----------------------------------------------------------|
+| `libsqlite3-dev`                | the `ez_sqlite` add-on, `ez_sqlc`, and their tests        |
+| `libsodium-dev`                 | the `ez_password` add-on (Argon2id) and its test          |
+| `pkg-config libllhttp-dev`      | the parser comparison fuzzer and the benchmark            |
+
+The PostgreSQL add-on needs nothing extra.
 
 ## Running the example
 
@@ -120,7 +150,11 @@ most:
   -w, --workers N             worker processes (default: one per CPU)
   -u, --user NAME             user to switch to after binding (when started as root)
       --max-body-bytes N      request body (default 1m)
+      --request-memory N      memory one request may use, query results included
       --header-timeout MS     time allowed to send a request's headers (default 10000)
+      --trust-proxy           behind a reverse proxy on this machine
+      --dev                   restart on rebuild, reload pages in the browser
+      --no-sandbox            run workers without the sandbox the app asked for
   -q, --quiet                 no access log
 ```
 
@@ -194,18 +228,21 @@ ez_add_pages(myapp BASE pages REGISTER app_pages_register PAGES ${PAGES})
 `setup` then calls `app_pages_register(app, NULL)`, which adds a route for every page. When
 cross-compiling, build `ez_cspc` for the build machine first and pass `-DEZ_CSPC=/path/to/ez_cspc`.
 
-The whole public API is in [include/ez/ez.h](include/ez/ez.h). How memory works:
+The core API is in [include/ez/ez.h](include/ez/ez.h), with databases, security, WebSockets
+and the sandbox in the other headers in [include/ez](include/ez), and the add-ons' headers in
+[addons](addons). How memory works:
 
 - Everything about a request is valid until its handler returns.
 - `ez_req_alloc` gives the handler memory that is freed automatically when the request ends.
 - `setup` runs once, in the master, before the workers start. The workers are forked from the
   master, so each one starts with its own copy of whatever `setup` created. A change one worker
-  makes later is not seen by the others.
+  makes later is not seen by the others; sessions, rate limits and WebSocket topics are shared
+  through memory ezweb sets up for them.
 - `setup` also runs before `--user` drops root, so it can open files that only root can read.
 
 ## Tests
 
-`ctest` runs three suites:
+`ctest` runs fourteen suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
   - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
@@ -239,6 +276,13 @@ The whole public API is in [include/ez/ez.h](include/ez/ez.h). How memory works:
 
   The server's log is left in `build/<preset>/itest-server.log`.
 
+The others each start a real server where they can: **async** (the run modes), **db_unit** and
+**db** (the database layer with SQLite), **queries** and **sqlc** (generated query code, and
+`ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
+the protocol), **security** (sessions across workers, sign-in, CSRF, rate limits),
+**password**, **websocket** (a hand-written client: framing, errors, publishing across workers,
+shutdown), **sandbox** (what a worker may and may not do) and **dev** (reloading and restarting).
+
 Fuzzing ([fuzz/fuzz_http.c](fuzz/fuzz_http.c)):
 
 ```sh
@@ -252,6 +296,9 @@ such as:
 
 - a static path never contains `..` or a dotfile;
 - a response never contains a bare CR or LF.
+
+[fuzz/fuzz_ws.c](fuzz/fuzz_ws.c) does the same for the WebSocket frame reader, checking the
+frames it sends back and its UTF-8 check.
 
 Differential fuzzing ([fuzz/fuzz_diff.c](fuzz/fuzz_diff.c)) runs ezweb's parser and llhttp
 on the same bytes. Every request ezweb accepts, llhttp must also accept, ending at the same byte,
@@ -270,7 +317,7 @@ Testing page ([docs/pages/testing.csp](docs/pages/testing.csp)).
 ## Layout
 
 ```
-include/ez/ez.h        public API
+include/ez/ez.h        core API; db.h, security.h, websocket.h, sandbox.h, crypto.h beside it
 src/master.c           command line, listening socket, worker supervision, restarts
 src/worker.c           event loop: connections, timeouts, writing responses, draining
 src/http_parser.c      strict HTTP/1.1 request parser with size limits
@@ -283,8 +330,20 @@ src/view.c             what pages hand their layouts: body, sections, values
 src/static.c           static files
 src/arena.c, buf.c     per-request memory and bounded buffers
 src/util.c             escaping, header validation, logging, clocks
+src/coro.c             coroutines for the coroutine run mode
+src/db.c               database pools, run modes, transactions, migrations
+src/security.c         sessions, sign-in, CSRF, rate limits
+src/crypto.c           SHA-1, SHA-256, HMAC, PBKDF2, base64, SipHash
+src/websocket.c        WebSocket frames, topics, publishing across workers
+src/sandbox.c          seccomp filter and Landlock
+src/dev.c              --dev: watching files, restarting, the reload script
+addons/sqlite/         the SQLite driver
+addons/pg/             the PostgreSQL driver
+addons/password/       Argon2id password hashing
 tools/ez_cspc.c        the page compiler (.csp to C)
+tools/ez_sqlc.c        named SQL queries to typed C functions
 cmake/EzPages.cmake    ez_add_pages() for CMake
+cmake/EzQueries.cmake  ez_add_queries() for CMake
 examples/hello/        a small example app without pages
 examples/demo/         the demo app (its own CMake project)
 docs/                  the documentation site (its own CMake project)
@@ -295,17 +354,19 @@ tests/, fuzz/, bench/  tests, fuzzing and the parser benchmark
 
 1. **Server core**: done.
 2. **Pages and pipeline**: done. `.csp` pages compiled to C, layouts, sections, partials,
-   status pages, middleware, forms, cookies, redirects. Not yet: reloading changed pages
-   without a restart during development.
-3. **Data**: an async database driver interface. SQLite is built in; external SQL servers plug
-   in as drivers. Also typed query code generation and migrations.
-4. **Security**: sessions, Argon2id passwords, CSRF protection, rate limiting, TLS with the
-   private key held in a separate process, and seccomp/Landlock sandboxing of workers. TLS will
-   come from a mature library, not new code, using the processor's AES instructions where it
-   has them and ChaCha20-Poly1305 where it doesn't (the Raspberry Pi 4 has none).
-5. **Extensibility**: WebSockets, WebAssembly plugins (WAMR), and a reverse proxy so an
-   existing web app can run behind ezweb and move across one page at a time.
-6. **Postgres driver**, and a benchmark against an equivalent ASP.NET Core app on a Cortex-A72.
+   status pages, middleware, forms, cookies, redirects.
+3. **Data**: done. Run modes, the database driver interface, the SQLite add-on, typed query
+   code generation and migrations.
+4. **Security**: done except TLS. Sessions, Argon2id passwords, CSRF protection, rate limiting
+   and seccomp/Landlock sandboxing of workers are built. Still to come: TLS with the private key
+   held in a separate process. TLS will come from a mature library, not new code, using the
+   processor's AES instructions where it has them and ChaCha20-Poly1305 where it doesn't (the
+   Raspberry Pi 4 has none).
+5. **Extensibility**: WebSockets and dev-mode reloading are built. Still to come: WebAssembly
+   plugins (WAMR), and a reverse proxy so an existing web app can run behind ezweb and move
+   across one page at a time.
+6. **Postgres**: the driver is built. Still to come: a benchmark against an equivalent ASP.NET
+   Core app on a Cortex-A72.
 
 ## Licence
 

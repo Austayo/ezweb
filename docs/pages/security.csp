@@ -1,0 +1,123 @@
+@page "/security"
+@layout layout
+<p>Sessions, signing in, roles, CSRF protection and rate limits are in the core library, in <code>&lt;ez/security.h&gt;</code>, and need nothing beyond the C library. Password hashing (Argon2id) is the <code>ez_password</code> add-on. You turn each piece on in <code>setup</code>.</p>
+<pre><code><span class="k">#include</span> &lt;ez/security.h&gt;
+<span class="k">#include</span> &lt;ez/password.h&gt;
+
+<span class="k">static</span> ez_rate *sign_in_limit;
+
+<span class="k">static int</span> setup(ez_app *app)
+{
+    <span class="k">if</span> (ez_sessions(app, NULL) != 0 || ez_csrf(app) != 0 ||
+        ez_protect(app, "/admin", "admin", "/sign-in") != 0 ||
+        ez_protect(app, "/account", NULL, "/sign-in") != 0)
+        <span class="k">return</span> -1;
+    sign_in_limit = ez_rate_new(app, 0.1, 5);   <span class="c">/* 5 tries, then one every 10 seconds */</span>
+    <span class="k">return</span> sign_in_limit ? 0 : -1;
+}</code></pre>
+
+<h2 id="sessions">Sessions</h2>
+<p>A session is a small set of keys and values kept on the server, found by a random id in a cookie. Session state lives in memory shared by every worker, so a session started by one worker is seen by all the others straight away, and it survives a worker restart. It doesn't survive a restart of the whole server.</p>
+<pre><code>ez_session_set(req, "cart", "3 items");        <span class="c">/* starts a session if there isn't one */</span>
+ez_str cart;
+<span class="k">if</span> (ez_session_get(req, "cart", &amp;cart))       <span class="c">/* NUL-terminated, valid for the request */</span>
+    ...
+ez_session_remove(req, "cart");
+ez_session_end(req);                           <span class="c">/* deletes it, and the browser's cookie */</span></code></pre>
+<p><code>ez_sessions(app, &amp;opts)</code> takes an <code>ez_session_opts</code>, or <code>NULL</code> for the defaults:</p>
+<table>
+  <thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>cookie_name</code></td><td><code>ez_session</code></td><td></td></tr>
+    <tr><td><code>idle_timeout</code></td><td>1800</td><td>Seconds without a request before the session ends</td></tr>
+    <tr><td><code>max_lifetime</code></td><td>43200</td><td>Seconds from when it started or was last renewed, however busy it is</td></tr>
+    <tr><td><code>max_sessions</code></td><td>1024</td><td>When full, the least recently used session nearby is dropped</td></tr>
+    <tr><td><code>data_size</code></td><td>1024</td><td>Bytes for each session's keys and values</td></tr>
+    <tr><td><code>secure</code></td><td>false</td><td>Send the session and CSRF cookies over HTTPS only. Turn it on behind an HTTPS proxy.</td></tr>
+    <tr><td><code>same_site</code></td><td><code>Lax</code></td><td><code>Lax</code> or <code>Strict</code></td></tr>
+  </tbody>
+</table>
+<p>Session ids are 32 random bytes from the kernel. The cookie is <code>HttpOnly</code>, so page scripts can't read it. <code>ez_session_renew(req)</code> gives a session a new id and cookie, keeping its values; do it whenever the user's privileges change, so an id someone planted or saw beforehand is useless afterwards. <code>ez_sign_in()</code> does it for you.</p>
+<p><code>ez_sessions()</code> adds a middleware, which also enforces <code>ez_protect()</code>, so where you call it in the middleware order matters: call it before middleware that needs to know who is signed in.</p>
+
+<h2 id="signin">Signing in, and roles</h2>
+<pre><code><span class="k">static int</span> sign_in_post(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    ez_str name, password;
+    <span class="k">if</span> (!ez_req_form(req, "name", &amp;name) || !ez_req_form(req, "password", &amp;password))
+        <span class="k">return</span> ez_res_error(res, 400);
+    <span class="k">unsigned</span> wait = ez_rate_take_key(sign_in_limit, name.ptr, name.len);
+    <span class="k">if</span> (wait)
+        <span class="k">return</span> ez_res_too_many(res, wait);
+
+    user_row u;   <span class="c">/* from your database: the stored hash and roles */</span>
+    <span class="k">int</span> found = user_by_name(req, db, name, &amp;u);
+    <span class="k">if</span> (found &lt; 0)
+        <span class="k">return</span> -1;
+    <span class="k">const char</span> *hash = found ? u.hash.ptr : NULL;          <span class="c">/* NULL: no such user */</span>
+    <span class="k">if</span> (!ez_password_verify(hash, ez_req_strdup(req, password)))
+        <span class="k">return</span> ez_res_redirect(res, 303, "/sign-in?failed=1");
+    <span class="k">if</span> (ez_sign_in(req, ez_req_strdup(req, name), u.roles.ptr) != 0)
+        <span class="k">return</span> -1;
+    <span class="k">return</span> ez_res_redirect(res, 303, ez_sign_in_next(req));
+}</code></pre>
+<ul>
+  <li><code>ez_sign_in(req, user, roles)</code> records who signed in, with roles as names separated by spaces or commas (or <code>NULL</code>), after renewing the session. Check the password first.</li>
+  <li><code>ez_user(req)</code> is the signed-in user, or <code>NULL</code>; <code>ez_has_role(req, "admin")</code> checks a role; <code>ez_sign_out(req)</code> ends the session.</li>
+  <li><code>ez_sign_in_next(req)</code> is the <code>next</code> value from the query string or form when it is a path on this site, and <code>/</code> otherwise, so a sign-in link can't be used to send people to another site.</li>
+</ul>
+<h3 id="protect">Protecting paths</h3>
+<p><code>ez_protect(app, prefix, role, sign_in_url)</code> makes everything at or under <code>prefix</code> need a signed-in user, with <code>role</code> unless it is <code>NULL</code>. Paths are compared after percent-decoding, segment by segment, the way routes are matched, so <code>/admin</code> covers <code>/admin</code> and <code>/admin/users</code> but not <code>/administrator</code>, and <code>/%61dmin</code> doesn't get round it.</p>
+<ul>
+  <li>Nobody signed in: GET and HEAD requests are redirected (303) to <code>sign_in_url</code> with <code>?next=</code> set to the page they wanted; anything else gets 401.</li>
+  <li>Signed in without the role: 403.</li>
+  <li>Every matching rule applies. Up to 16.</li>
+</ul>
+
+<h2 id="csrf">CSRF protection</h2>
+<p>A cross-site request forgery is another site's page making the browser send a request to yours, with your user's cookies attached. <code>ez_csrf(app)</code> turns on two defences:</p>
+<ul>
+  <li>Every POST, PUT, PATCH and DELETE must carry a token from <code>ez_csrf_token(req)</code>, in a form field named <code>_csrf</code> or an <code>X-CSRF-Token</code> header. Tokens are tied to a cookie and, when there is one, to the session, so they stop working when the user signs in or out.</li>
+  <li>The request must not come from another site, judged by the <code>Origin</code> and <code>Sec-Fetch-Site</code> headers browsers send.</li>
+</ul>
+<p>Anything else gets 403. In a page, put the field in every form:</p>
+<pre><code>&lt;form method="post" action="/jobs"&gt;
+    @@{ <span class="k">if</span> (ez_csrf_field(req, res) != 0) <span class="k">return</span> -1; }
+    &lt;input name="title"&gt; &lt;button&gt;Add&lt;/button&gt;
+&lt;/form&gt;</code></pre>
+<p>Scripts send <code>ez_csrf_token(req)</code> in the <code>X-CSRF-Token</code> header. <code>ez_csrf_skip(app, "/hooks")</code> leaves out paths whose requests prove themselves another way, such as signed webhooks.</p>
+
+<h2 id="rate">Rate limits</h2>
+<p><code>ez_rate_new(app, per_second, burst)</code> makes a token bucket per client, shared by every worker: a client may make <code>burst</code> requests at once, and the allowance refills at <code>per_second</code>.</p>
+<ul>
+  <li><code>ez_rate_take(rate, req)</code> takes one request from the client's allowance and returns 0 when it may go ahead, or how many seconds until it may. Clients are told apart by IP address, IPv6 ones by their /64 network.</li>
+  <li><code>ez_rate_take_key(rate, key, len)</code> does the same keyed by anything, such as the user name typed into a sign-in form, so guessing one account's password from many addresses is limited too.</li>
+  <li><code>ez_use(app, ez_rate_limit, rate)</code> limits every request.</li>
+  <li><code>ez_res_too_many(res, seconds)</code> answers 429 with a <code>Retry-After</code> header.</li>
+  <li>Each limiter tracks up to 4096 clients; when more turn up, the ones with the most allowance left are forgotten first.</li>
+</ul>
+
+<h2 id="proxy">Behind a reverse proxy</h2>
+<p>Behind a proxy on the same machine (nginx, Caddy), every request seems to come from 127.0.0.1. Start the server with <code>--trust-proxy</code> and <code>ez_req_client_ip()</code>, rate limits and the access log use the address in the last <code>X-Forwarded-For</code> header instead, for requests that come from a loopback address. The header is ignored from anywhere else, so clients can't forge it.</p>
+
+<h2 id="passwords">Passwords</h2>
+<p>The <code>ez_password</code> add-on hashes passwords with Argon2id through libsodium. It is built when libsodium is installed (<code>sudo apt install libsodium-dev</code>); link <code>ez_password</code>.</p>
+<pre><code><span class="k">char</span> hash[EZ_PASSWORD_HASH_MAX];
+<span class="k">if</span> (ez_password_hash(password, hash) != 0)      <span class="c">/* store hash with the user */</span>
+    <span class="k">return</span> -1;
+...
+<span class="k">if</span> (ez_password_verify(stored_or_null, typed)) {
+    <span class="k">if</span> (ez_password_needs_rehash(stored_or_null))
+        ...                                     <span class="c">/* hash typed again with today's settings */</span>
+}</code></pre>
+<ul>
+  <li>Hashing is slow and memory-hungry on purpose, so stolen hashes are expensive to crack. The default is 2 passes over 19 MiB, OWASP's recommendation, which takes a fraction of a second on a Raspberry Pi 4.</li>
+  <li><code>ez_password_verify(NULL, typed)</code>, for a user who doesn't exist, takes as long as a real check and returns false, so response times don't reveal which names exist.</li>
+  <li>The work runs on a thread of its own: in coroutine mode only the calling request waits. Each process runs one hash at a time by default, which caps the memory a burst of sign-ins can take.</li>
+  <li><code>ez_password_set_cost(passes, memory_bytes, concurrent)</code> changes the cost; call it in <code>setup</code>.</li>
+</ul>
+
+<h2 id="crypto">Cryptographic helpers</h2>
+<p><code>&lt;ez/crypto.h&gt;</code> has small building blocks with no library behind them, for signing tokens or checking webhooks: <code>ez_sha1</code>, <code>ez_sha256</code> (also in pieces), <code>ez_hmac_sha256</code>, <code>ez_pbkdf2_sha256</code>, <code>ez_base64_encode</code> and <code>ez_base64_decode</code> (standard or URL-safe), <code>ez_siphash</code>, <code>ez_random</code> (kernel random bytes) and <code>ez_equal_secret</code> (a constant-time comparison). Don't use PBKDF2 for passwords: it is there because Postgres's SCRAM login needs it.</p>
+
+<div class="callout warn"><strong>No HTTPS yet</strong><p>Session cookies and passwords cross the network in the clear until ezweb has TLS. Run it behind an HTTPS reverse proxy (with <code>--trust-proxy</code> and <code>secure</code> sessions), or only on a network you trust.</p></div>

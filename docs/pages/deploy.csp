@@ -1,6 +1,6 @@
 @page "/deploy"
 @layout layout
-<div class="callout warn"><strong>Trusted networks only, for now</strong><p>Until milestone 4 brings HTTPS and sessions, run ezweb on a local network you trust, and reach it from outside through a VPN such as WireGuard, never through a port opened to the internet.</p></div>
+<div class="callout warn"><strong>No HTTPS yet</strong><p>Until ezweb has HTTPS, run it on a local network you trust and reach it from outside through a VPN such as WireGuard, or put an HTTPS reverse proxy (Caddy, nginx) in front of it on the same machine and start ezweb with <code>--bind 127.0.0.1 --trust-proxy</code>. Never open its port straight to the internet.</p></div>
 
 <h2 id="build">A release build</h2>
 <pre><code>cmake --preset release
@@ -39,7 +39,8 @@ journalctl -u myapp -f          <span class="c"># the log: ezweb writes to stand
 <ul>
   <li><code>WorkingDirectory</code> matters because a relative static directory is relative to it.</li>
   <li><code>TimeoutStopSec</code> should be longer than <code>--drain-timeout</code> (10 s) plus two seconds, so systemd doesn't kill workers that are still finishing.</li>
-  <li><code>ProtectSystem=strict</code> makes the whole file system read-only for the service except <code>ReadWritePaths</code>, which is where its data will live from milestone 3.</li>
+  <li><code>ProtectSystem=strict</code> makes the whole file system read-only for the service except <code>ReadWritePaths</code>, which is where its data lives: a SQLite database's folder, uploads.</li>
+  <li>The service's own hardening and ezweb's <a href="/sandbox">sandbox</a> work together: systemd limits the whole service, the sandbox limits each worker further.</li>
 </ul>
 
 <h2 id="restart">Restarting</h2>

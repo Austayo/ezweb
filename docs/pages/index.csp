@@ -56,24 +56,28 @@
     <tr><td>Dependency injection</td><td>The <code>ctx</code> pointer given when a route, middleware or the pages are registered</td></tr>
     <tr><td>Model binding and validation</td><td>None: read each field and check it yourself</td></tr>
     <tr><td>Tag helpers</td><td>None: write the HTML</td></tr>
-    <tr><td><code>dotnet watch</code> hot reload</td><td>Not yet: rebuild and restart</td></tr>
-    <tr><td>Entity Framework Core</td><td>Named SQL queries compiled to C functions (milestone 3, see <a href="/roadmap">Roadmap</a>)</td></tr>
-    <tr><td>Identity, antiforgery, HTTPS</td><td>Milestone 4 (see <a href="/roadmap">Roadmap</a>)</td></tr>
-    <tr><td>SignalR</td><td>WebSockets, milestone 5</td></tr>
+    <tr><td><code>async</code>/<code>await</code></td><td><a href="/run-modes">Coroutine mode</a>: the same straight-line code, and only the waiting request waits</td></tr>
+    <tr><td><code>dotnet watch</code> hot reload</td><td><a href="/dev"><code>--dev</code></a>: restarts on a rebuild and reloads the browser</td></tr>
+    <tr><td>Entity Framework Core</td><td><a href="/databases">SQL with numbered parameters</a>, migrations, and named queries compiled to typed C functions by <code>ez_sqlc</code></td></tr>
+    <tr><td>Session state, cookie authentication, <code>[Authorize]</code></td><td><a href="/security"><code>ez_sessions</code>, <code>ez_sign_in</code>, <code>ez_protect</code></a></td></tr>
+    <tr><td>Antiforgery tokens, rate limiting</td><td><code>ez_csrf</code>, <code>ez_rate_new</code></td></tr>
+    <tr><td>Identity's password hasher</td><td>The <code>ez_password</code> add-on (Argon2id)</td></tr>
+    <tr><td>SignalR</td><td><a href="/websockets">WebSockets</a> with topics that reach every worker</td></tr>
+    <tr><td>HTTPS in Kestrel</td><td>Not yet (see <a href="/roadmap">Roadmap</a>)</td></tr>
   </tbody>
 </table>
 
 <h2 id="different">What is different</h2>
 <ul>
-  <li><strong>Handlers are synchronous and must not block.</strong> Each worker process serves many connections from one thread. A handler that waits on a slow disk, a network call or <code>sleep()</code> holds up every other request on that worker. There is no <code>async</code>/<code>await</code>; the database layer in milestone 3 runs queries before the page renders, so pages stay synchronous.</li>
+  <li><strong>There is no <code>async</code>/<code>await</code>.</strong> Each worker process serves many connections from one thread. By default a handler that waits (for a query, a network call, <code>sleep()</code>) holds up every other request on that worker. In <a href="/run-modes">coroutine mode</a> waits through ezweb (queries, <code>ez_wait_fd</code>) let the worker serve others meanwhile, with no change to the code.</li>
   <li><strong>Memory belongs to the request.</strong> Everything the framework hands you, and everything you get from <code>ez_req_alloc</code>, is freed in one go when the response has been built. There is nothing to free yourself, and nothing may be kept after the request.</li>
-  <li><strong>Workers share nothing.</strong> Each CPU core runs its own worker process, forked after <code>setup</code>. A global variable changed in one worker is not seen by the others. Shared state belongs in the database.</li>
+  <li><strong>Workers share little.</strong> Each CPU core runs its own worker process, forked after <code>setup</code>. A global variable changed in one worker is not seen by the others. Sessions, rate limits and WebSocket topics are shared for you; anything else shared belongs in the database.</li>
   <li><strong>Mistakes show up at build time.</strong> A misspelt variable in a page is a C compiler error that points at the line in the <code>.csp</code> file, not a failure on the first request.</li>
   <li><strong>Output is escaped unless you say otherwise.</strong> Every <code>@@value</code> in a page is HTML-escaped. Only <code>@@raw</code> writes unescaped text.</li>
 </ul>
 
 <h2 id="not-yet">Not in ezweb yet</h2>
-<p>HTTPS, sessions, sign-in, database access, WebSockets and WebAssembly extensions are planned for later milestones; see <a href="/roadmap">Roadmap</a>. Until HTTPS and sessions exist, run ezweb only on a trusted network.</p>
+<p>HTTPS and WebAssembly extensions are planned; see <a href="/roadmap">Roadmap</a>. Until HTTPS exists, run ezweb only on a trusted network, or behind an HTTPS reverse proxy on the same machine.</p>
 
 <h2 id="contents">In this section</h2>
 <ul class="cards">
@@ -86,7 +90,13 @@
   <li><a href="/layouts"><strong>Layouts and partials</strong><span>Sharing structure between pages.</span></a></li>
   <li><a href="/middleware"><strong>Middleware</strong><span>Code that runs around every request.</span></a></li>
   <li><a href="/static"><strong>Static files</strong><span>CSS, images and downloads.</span></a></li>
+  <li><a href="/run-modes"><strong>Run modes</strong><span>Inline, coroutines and callbacks.</span></a></li>
+  <li><a href="/databases"><strong>Databases</strong><span>SQLite, PostgreSQL and typed queries.</span></a></li>
+  <li><a href="/security"><strong>Security</strong><span>Sessions, sign-in, CSRF, rate limits, passwords.</span></a></li>
+  <li><a href="/websockets"><strong>WebSockets</strong><span>Live connections and publishing.</span></a></li>
   <li><a href="/config"><strong>Configuration</strong><span>Options, limits and default headers.</span></a></li>
+  <li><a href="/sandbox"><strong>Sandbox</strong><span>seccomp and Landlock for every worker.</span></a></li>
+  <li><a href="/dev"><strong>Dev mode</strong><span>Restart on rebuild, reload the browser.</span></a></li>
   <li><a href="/deploy"><strong>Deployment</strong><span>systemd, restarts, building for Arm.</span></a></li>
   <li><a href="/testing"><strong>Testing</strong><span>Tests, sanitizers and fuzzing.</span></a></li>
   <li><a href="/api"><strong>API reference</strong><span>Everything in ez/ez.h.</span></a></li>

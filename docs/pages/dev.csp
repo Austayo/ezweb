@@ -1,0 +1,28 @@
+@page "/dev"
+@layout layout
+<p>Start the server with <code>--dev</code> while you work on it. Rebuild, and the running server switches to the new build and the page in your browser reloads itself; change a static file, and the page reloads straight away.</p>
+<pre><code>./build/debug/myapp --dev</code></pre>
+<p>Rebuild however you like: from your editor, or <code>cmake --build --preset debug</code> in another terminal. Nothing about the app changes, and none of this exists without <code>--dev</code>.</p>
+
+<h2 id="restart">Restarting on a rebuild</h2>
+<p>The master watches the program's own file. When it has changed, stayed unchanged for 300 ms and is a complete program (the linker has finished writing it), the master stops its workers and runs the new build in its place, handing it the listening socket. The port never closes: requests that arrive during the switch wait for the new workers instead of failing. A restart usually takes a few tens of milliseconds, setup included.</p>
+<ul>
+  <li>Pages (<code>.csp</code>) are compiled into the program, so changing one is a rebuild like any other code.</li>
+  <li>Workers get up to 2 seconds to finish what they are doing, rather than the usual drain time.</li>
+  <li>If the new build can't be started at all, the old one carries on. If it starts and then fails in <code>setup</code>, the server stops with the error in the log, as it would at any start; fix it and start it again.</li>
+</ul>
+
+<h2 id="reload">Reloading the page</h2>
+<p>With <code>--dev</code>, every HTML response, from a handler, a page or a static file, gets a small script added before its <code>&lt;/body&gt;</code>. The script keeps a WebSocket open to <code>/_ez/dev</code>, which tells it which build is running. When the server comes back with a different build, the page reloads.</p>
+<p>A strict <code>Content-Security-Policy</code> would block that script, so in dev mode the policy header gets the script's hash added where scripts are decided, and <code>'self'</code> where connections are, for its WebSocket. Even <code>script-src 'none'</code> lets it through, and the page's own scripts are judged exactly as before. A policy in a <code>&lt;meta&gt;</code> tag isn't changed.</p>
+<p>The master also watches the folders of every <a href="/static">static mount</a>, with their subfolders. A change there (100 ms after the last one) reloads every open page without restarting anything.</p>
+
+<h2 id="defaults">Other defaults</h2>
+<table>
+  <thead><tr><th></th><th>With <code>--dev</code></th><th>Change it with</th></tr></thead>
+  <tbody>
+    <tr><td>Address</td><td>127.0.0.1, so <code>/_ez/dev</code> and debug output stay on your machine</td><td><code>--bind</code>, to try it from a phone on the same network, say</td></tr>
+    <tr><td>Log level</td><td>debug</td><td><code>--log-level</code></td></tr>
+  </tbody>
+</table>
+<div class="callout"><strong>Development only</strong><p>Don't run a public server with <code>--dev</code>: it adds a script to every page and restarts when its file changes.</p></div>

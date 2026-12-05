@@ -11,6 +11,8 @@
  * without a restart: the master publishes "reload" to every worker. */
 #include "ez_internal.h"
 
+#include "ez/crypto.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -95,8 +97,9 @@ static int file_into_body(ez_res *res)
     return 0;
 }
 
-/* Puts the script before the last </body>, or at the end when there isn't one. */
-static void inject(ez_res *res)
+/* Puts the script before the last </body>, or at the end when there isn't one. False when the
+ * body is too big to add to: the page just won't reload itself. */
+static bool inject(ez_res *res)
 {
     ez_buf *b = res->body;
     size_t sl = sizeof reload_script - 1, at = b->len;
@@ -107,10 +110,192 @@ static void inject(ez_res *res)
         }
     }
     if (ez_buf_reserve(b, sl) != 0)
-        return; /* too big to add to: the page just won't reload itself */
+        return false;
     memmove(b->data + at + sl, b->data + at, b->len - at);
     memcpy(b->data + at, reload_script, sl);
     b->len += sl;
+    return true;
+}
+
+/* ---- Letting the script past the page's Content-Security-Policy ----
+ *
+ * A strict policy (script-src 'none' or 'self') would block the inline script, and the page would
+ * never reload. So in dev mode the policy gets the script's hash added where scripts are decided,
+ * and 'self' where the socket's connection is, and nothing else changes: the page's own scripts
+ * are judged exactly as before. */
+
+#define MAX_DIRECTIVES 32
+
+static char script_hash[64]; /* 'sha256-...' */
+
+typedef struct directive {
+    ez_str name, sources;
+} directive;
+
+static bool csp_space(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+static ez_str csp_trim(const char *p, size_t n)
+{
+    while (n && csp_space(*p)) {
+        p++;
+        n--;
+    }
+    while (n && csp_space(p[n - 1]))
+        n--;
+    return (ez_str){ p, n };
+}
+
+/* The policy's directives, or -1 when there are too many to rewrite safely. */
+static int csp_split(ez_str v, directive *d)
+{
+    int nd = 0;
+    for (size_t i = 0; i <= v.len;) {
+        size_t j = i;
+        while (j < v.len && v.ptr[j] != ';')
+            j++;
+        ez_str part = csp_trim(v.ptr + i, j - i);
+        if (part.len) {
+            if (nd == MAX_DIRECTIVES)
+                return -1;
+            size_t k = 0;
+            while (k < part.len && !csp_space(part.ptr[k]))
+                k++;
+            d[nd].name = (ez_str){ part.ptr, k };
+            d[nd].sources = csp_trim(part.ptr + k, part.len - k);
+            nd++;
+        }
+        i = j + 1;
+    }
+    return nd;
+}
+
+static int csp_find(const directive *d, int nd, const char *name)
+{
+    for (int i = 0; i < nd; i++)
+        if (ez_str_ieq_cstr(d[i].name, name))
+            return i;
+    return -1;
+}
+
+/* Whether the source list has a source equal to s, or (prefix) starting with it. */
+static bool csp_has(ez_str list, const char *s, bool prefix)
+{
+    size_t sl = strlen(s);
+    for (size_t i = 0; i < list.len;) {
+        while (i < list.len && csp_space(list.ptr[i]))
+            i++;
+        size_t j = i;
+        while (j < list.len && !csp_space(list.ptr[j]))
+            j++;
+        if ((prefix ? j - i >= sl : j - i == sl) && strncasecmp(list.ptr + i, s, sl) == 0)
+            return true;
+        i = j;
+    }
+    return false;
+}
+
+/* True when inline scripts already run: 'unsafe-inline' counts only without nonces or hashes. */
+static bool csp_inline_ok(ez_str list)
+{
+    return csp_has(list, "'unsafe-inline'", false) && !csp_has(list, "'nonce-", true) &&
+           !csp_has(list, "'sha", true) && !csp_has(list, "'strict-dynamic'", false);
+}
+
+static void csp_put(char *out, size_t *n, const char *p, size_t len)
+{
+    memcpy(out + *n, p, len);
+    *n += len;
+}
+
+/* Writes "name sources", or "name sources extra" without 'none', which can't sit beside other
+ * sources. */
+static void csp_put_directive(char *out, size_t *n, ez_str name, ez_str list, const char *extra)
+{
+    csp_put(out, n, name.ptr, name.len);
+    for (size_t i = 0; i < list.len;) {
+        while (i < list.len && csp_space(list.ptr[i]))
+            i++;
+        size_t j = i;
+        while (j < list.len && !csp_space(list.ptr[j]))
+            j++;
+        if (j > i && !(extra && j - i == 6 && strncasecmp(list.ptr + i, "'none'", 6) == 0)) {
+            csp_put(out, n, " ", 1);
+            csp_put(out, n, list.ptr + i, j - i);
+        }
+        i = j;
+    }
+    if (extra) {
+        csp_put(out, n, " ", 1);
+        csp_put(out, n, extra, strlen(extra));
+    }
+}
+
+/* The policy with the reload script allowed, or v itself when it already is. */
+static ez_str csp_allow(ez_arena *a, ez_str v)
+{
+    directive d[MAX_DIRECTIVES];
+    int nd = csp_split(v, d);
+    if (nd <= 0)
+        return v;
+    int def = csp_find(d, nd, "default-src");
+    int script = csp_find(d, nd, "script-src-elem"); /* decides <script> elements when present */
+    if (script < 0)
+        script = csp_find(d, nd, "script-src");
+    int conn = csp_find(d, nd, "connect-src");
+    int script_from = script >= 0 ? script : def, conn_from = conn >= 0 ? conn : def;
+    bool fix_script = script_from >= 0 && !csp_inline_ok(d[script_from].sources);
+    bool fix_conn = conn_from >= 0 && !csp_has(d[conn_from].sources, "'self'", false) &&
+                    !csp_has(d[conn_from].sources, "*", false);
+    if (!fix_script && !fix_conn)
+        return v;
+
+    /* Rewritten directives take at most v.len + 1 plus "; " between them; the two that may be
+     * added copy default-src (under v.len each) plus a name, the hash and 'self'. */
+    char *out = ez_arena_alloc(a, 3 * v.len + 2 * MAX_DIRECTIVES + 256);
+    if (!out)
+        return v;
+    size_t n = 0;
+    for (int i = 0; i < nd; i++) {
+        if (n)
+            csp_put(out, &n, "; ", 2);
+        if (i == script && fix_script)
+            csp_put_directive(out, &n, d[i].name, d[i].sources, script_hash);
+        else if (i == conn && fix_conn)
+            csp_put_directive(out, &n, d[i].name, d[i].sources, "'self'");
+        else
+            csp_put_directive(out, &n, d[i].name, d[i].sources, NULL);
+    }
+    if (script < 0 && fix_script) {
+        csp_put(out, &n, "; ", 2);
+        csp_put_directive(out, &n, EZ_LIT("script-src"), d[def].sources, script_hash);
+    }
+    if (conn < 0 && fix_conn) {
+        csp_put(out, &n, "; ", 2);
+        csp_put_directive(out, &n, EZ_LIT("connect-src"), d[def].sources, "'self'");
+    }
+    return (ez_str){ out, n };
+}
+
+static void allow_script(ez_res *res)
+{
+    for (size_t i = 0; i < res->nheaders; i++)
+        if (ez_str_ieq_cstr(res->headers[i].name, "content-security-policy") ||
+            ez_str_ieq_cstr(res->headers[i].name, "content-security-policy-report-only"))
+            res->headers[i].value = csp_allow(res->arena, res->headers[i].value);
+}
+
+static void hash_script(void)
+{
+    const char *start = reload_script + strlen("<script>");
+    const char *end = strstr(start, "</script>");
+    uint8_t h[EZ_SHA256_LEN];
+    ez_sha256(start, (size_t)(end - start), h);
+    char b64[EZ_BASE64_LEN(EZ_SHA256_LEN)];
+    ez_base64_encode(h, sizeof h, b64, false);
+    snprintf(script_hash, sizeof script_hash, "'sha256-%s'", b64);
 }
 
 static int dev_middleware(ez_req *req, ez_res *res, ez_next *next, void *ctx)
@@ -121,13 +306,15 @@ static int dev_middleware(ez_req *req, ez_res *res, ez_next *next, void *ctx)
         return rc;
     if (res->file_fd >= 0 && file_into_body(res) != 0)
         return rc;
-    inject(res);
+    if (inject(res))
+        allow_script(res);
     return rc;
 }
 
 int ez_dev_setup(ez_app *app)
 {
     snprintf(boot_id, sizeof boot_id, "%llu-%d", (unsigned long long)ez_now_ms(), (int)getpid());
+    hash_script();
     if (ez_route(app, EZ_GET, "/_ez/dev", dev_route, NULL) != 0 || app->nmiddleware >= EZ_MAX_MIDDLEWARE) {
         ez_log(EZ_LOG_ERROR, "--dev: can't add /_ez/dev (is it taken, or are there 16 middleware?)");
         return -1;

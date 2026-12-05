@@ -1,6 +1,6 @@
 @page "/api"
 @layout layout
-<p>Everything an application uses is declared in one header, <code>#include &lt;ez/ez.h&gt;</code>. Functions that return <code>int</code> return 0 on success and -1 on failure unless stated otherwise. Strings passed in are copied where they need to outlive the call, unless the entry says they must stay valid.</p>
+<p>The core of what an application uses is declared in one header, <code>#include &lt;ez/ez.h&gt;</code>, listed in full here. The other headers are covered on their own pages (see <a href="#headers">below</a>). Functions that return <code>int</code> return 0 on success and -1 on failure unless stated otherwise. Strings passed in are copied where they need to outlive the call, unless the entry says they must stay valid.</p>
 <ul>
   <li><a href="#types">Types</a></li>
   <li><a href="#strings">Strings</a></li>
@@ -11,7 +11,9 @@
   <li><a href="#response">Response</a></li>
   <li><a href="#typed">Typed writers</a></li>
   <li><a href="#cookies">Cookies</a></li>
+  <li><a href="#waiting">Run modes and waiting</a></li>
   <li><a href="#views">Views</a></li>
+  <li><a href="#headers">Other headers</a></li>
 </ul>
 
 <h2 id="types">Types</h2>
@@ -91,11 +93,17 @@
   <dt><code>bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out);</code></dt>
   <dd>A cookie by exact name, as sent, without surrounding quotes.</dd>
   <dt><code>void *ez_req_alloc(ez_req *req, size_t size);</code></dt>
-  <dd>Memory, aligned for any type, freed automatically when the request ends. <code>NULL</code> past the per-request limit.</dd>
+  <dd>Memory, aligned for any type, freed automatically when the request ends. <code>NULL</code> past the per-request limit (<code>--request-memory</code>).</dd>
+  <dt><code>char *ez_req_strdup(ez_req *req, ez_str s);</code></dt>
+  <dd>A NUL-terminated copy of <code>s</code> in the request's memory, for functions that take a C string (a form field for <code>ez_sign_in()</code>, say). <code>NULL</code> past the per-request limit.</dd>
+  <dt><code>const char *ez_req_client_ip(ez_req *req);</code></dt>
+  <dd>The client's IP address as text, such as <code>192.0.2.7</code> or <code>2001:db8::1</code>. With <code>--trust-proxy</code>, a request from a loopback address gives the last address in its <code>X-Forwarded-For</code> header instead.</dd>
   <dt><code>int ez_req_set_item(ez_req *req, const char *key, void *value);</code></dt>
   <dd>Stores a value under a key for the rest of the request; replaces an existing key. The key and value must stay valid for the request. At most 8 keys; -1 when full.</dd>
   <dt><code>void *ez_req_item(const ez_req *req, const char *key);</code></dt>
   <dd>The value stored under <code>key</code>, or <code>NULL</code>.</dd>
+  <dt><code>int ez_req_on_end(ez_req *req, void (*fn)(ez_req *req, void *ctx), void *ctx);</code></dt>
+  <dd>Runs <code>fn(req, ctx)</code> when the request ends: after its response has been built, or if the worker stops first. For releasing what a request holds, such as a transaction or a lock. Registering the same <code>fn</code> and <code>ctx</code> twice runs it once. At most 8 per request.</dd>
 </dl>
 
 <h2 id="response">Response</h2>
@@ -146,6 +154,23 @@
   <dd>Adds a <code>Set-Cookie</code> header. <code>opts</code> may be <code>NULL</code>: <code>Path=/</code>, no <code>Domain</code>, a session cookie, <code>HttpOnly</code>, <code>SameSite=Lax</code>. <code>max_age</code> is seconds; 0 means until the browser closes and -1 deletes the cookie. Fails for a name that isn't a token, a value with a space, quote, comma, semicolon, backslash or control character, an unknown <code>same_site</code>, or <code>SameSite=None</code> without <code>secure</code>. See <a href="/responses#cookies">Cookies</a>.</dd>
 </dl>
 
+<h2 id="waiting">Run modes and waiting</h2>
+<p>See <a href="/run-modes">Inline, coroutines and callbacks</a> for how these fit together.</p>
+<dl class="terms">
+  <dt><code>int ez_set_run_mode(ez_app *app, ez_run_mode mode, size_t stack_size);</code></dt>
+  <dd><code>EZ_RUN_INLINE</code> (the default) or <code>EZ_RUN_COROUTINE</code>. <code>stack_size</code> is each request's stack in coroutine mode, 0 for 256 KB. Call it in <code>setup</code>.</dd>
+  <dt><code>int ez_wait_fd(int fd, int events, int timeout_ms);</code></dt>
+  <dd>Waits until <code>fd</code> is ready for <code>EZ_IO_READ</code>, <code>EZ_IO_WRITE</code> or both, or <code>timeout_ms</code> passes (-1: no limit). In coroutine mode only the calling request waits. Returns the ready events, possibly with <code>EZ_IO_ERROR</code>; 0 when the time ran out; -1 on failure.</dd>
+  <dt><code>ez_watch *ez_watch_fd(int fd, int events, ez_watch_fn fn, void *ctx);</code></dt>
+  <dd>Calls <code>fn(watch, events, ctx)</code> from the worker's event loop whenever <code>fd</code> is ready, until <code>ez_unwatch()</code>. Only in a worker: <code>NULL</code> during setup. The callback must not wait.</dd>
+  <dt><code>int ez_watch_events(ez_watch *watch, int events);</code> <code>void ez_unwatch(ez_watch *watch);</code></dt>
+  <dd>Change what a watch waits for; stop it. <code>ez_unwatch()</code> is safe from inside the watch's own callback.</dd>
+  <dt><code>ez_defer *ez_res_defer(ez_req *req);</code></dt>
+  <dd>Lets a handler finish its response later, from a callback. The request and response stay valid, and the handler's return value is ignored, until <code>ez_defer_done()</code>. <code>NULL</code> if the request is already deferred or the handler has returned.</dd>
+  <dt><code>void ez_defer_done(ez_defer *defer, int rc);</code></dt>
+  <dd>Sends the deferred response, or 500 when <code>rc</code> is negative. Must be called exactly once.</dd>
+</dl>
+
 <h2 id="views">Views</h2>
 <p>Generated page code calls these; a hand-written handler can too, to render a page body and layout of its own.</p>
 <dl class="terms">
@@ -166,3 +191,20 @@
   <dt><code>size_t ez_view_section_begin(ez_res *res);</code> <code>int ez_view_section_end(ez_res *res, ez_view *view, const char *name, size_t mark);</code></dt>
   <dd>Capture a section: everything written between the two calls is moved out of the body into the view under <code>name</code> (which must stay valid for the request). At most 8 sections. <code>@@section</code> generates these.</dd>
 </dl>
+
+<h2 id="headers">Other headers</h2>
+<table>
+  <thead><tr><th>Header</th><th>Link</th><th>What it has</th></tr></thead>
+  <tbody>
+    <tr><td><code>&lt;ez/db.h&gt;</code></td><td><code>ez</code></td><td>Databases: <code>ez_db_add</code>, queries, transactions, migrations, reading rows. See <a href="/databases">Databases</a>.</td></tr>
+    <tr><td><code>&lt;ez/db_driver.h&gt;</code></td><td><code>ez</code></td><td>The interface a database driver implements.</td></tr>
+    <tr><td><code>&lt;ez/security.h&gt;</code></td><td><code>ez</code></td><td>Sessions, sign-in and roles, <code>ez_protect</code>, CSRF, rate limits. See <a href="/security">Security</a>.</td></tr>
+    <tr><td><code>&lt;ez/crypto.h&gt;</code></td><td><code>ez</code></td><td>SHA-1, SHA-256, HMAC, PBKDF2, Base64, SipHash, random bytes, constant-time comparison.</td></tr>
+    <tr><td><code>&lt;ez/websocket.h&gt;</code></td><td><code>ez</code></td><td>WebSockets and publishing to topics. See <a href="/websockets">WebSockets</a>.</td></tr>
+    <tr><td><code>&lt;ez/sandbox.h&gt;</code></td><td><code>ez</code></td><td><code>ez_sandbox</code> and <code>ez_sandbox_allow</code>. See <a href="/sandbox">Sandbox</a>.</td></tr>
+    <tr><td><code>&lt;ez/sqlite.h&gt;</code></td><td><code>ez_sqlite</code></td><td><code>ez_sqlite_driver()</code>, the SQLite add-on.</td></tr>
+    <tr><td><code>&lt;ez/pg.h&gt;</code></td><td><code>ez_pg</code></td><td><code>ez_pg_driver()</code>, the PostgreSQL add-on.</td></tr>
+    <tr><td><code>&lt;ez/password.h&gt;</code></td><td><code>ez_password</code></td><td>Argon2id: <code>ez_password_hash</code>, <code>ez_password_verify</code>, <code>ez_password_needs_rehash</code>, <code>ez_password_set_cost</code>.</td></tr>
+  </tbody>
+</table>
+<p>Every header has a comment on each declaration, and those comments are the full reference.</p>

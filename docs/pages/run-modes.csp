@@ -1,0 +1,74 @@
+@page "/run-modes"
+@layout layout
+<p>Handlers and pages are ordinary functions that return when the response is ready. Sooner or later one has to wait for something: a database query, another server, a timer. ezweb gives you three ways to do that, and you can mix them in one app.</p>
+
+<h2 id="modes">The three ways</h2>
+<table>
+  <thead><tr><th>Way</th><th>How you write it</th><th>What waits</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Inline</strong> (the default)</td><td>Straight-line code: call, get the answer, carry on.</td><td>The whole worker. The other workers carry on.</td><td>Waits are short, like queries on a local SQLite file.</td></tr>
+    <tr><td><strong>Coroutines</strong></td><td>Exactly the same code as inline.</td><td>Only the request that is waiting. Its worker serves other connections meanwhile.</td><td>Waits are longer or unpredictable: Postgres over a network, password hashing, other services.</td></tr>
+    <tr><td><strong>Callbacks</strong></td><td>Start the work, return, and finish the response in a callback.</td><td>Nothing.</td><td>You are wrapping a library that already works with callbacks, or you want full control.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="coroutine">Coroutine mode</h2>
+<pre><code><span class="k">static int</span> setup(ez_app *app)
+{
+    <span class="k">if</span> (ez_set_run_mode(app, EZ_RUN_COROUTINE, 0) != 0)   <span class="c">/* 0: 256 KB stacks */</span>
+        <span class="k">return</span> -1;
+    ...
+}</code></pre>
+<p>Each request then runs on a small stack of its own. When it calls something that has to wait, such as <code>ez_db_query()</code> or <code>ez_wait_fd()</code>, ezweb switches back to the worker's event loop, which serves other connections, and resumes the request where it left off once its wait is over. Your code doesn't change: there is no <code>async</code> or <code>await</code> to add, and pages work exactly as before.</p>
+<ul>
+  <li><strong>Stack size.</strong> 256 KB by default, up to 64 MB. Only the pages a request actually touches use memory. Running off the end of the stack crashes the worker (the master restarts it), so keep big arrays off the stack: use <code>ez_req_alloc()</code>.</li>
+  <li><strong>Stay in the worker.</strong> Don't block with <code>sleep()</code> or a blocking <code>read()</code> in this mode either: those stop the whole worker just as inline. Wait with <code>ez_wait_fd()</code> instead.</li>
+  <li><strong>WebSocket callbacks</strong> run the same way, so they may wait too (see <a href="/websockets">WebSockets</a>).</li>
+</ul>
+
+<h2 id="wait">Waiting on a file descriptor</h2>
+<pre><code><span class="k">int</span> ez_wait_fd(<span class="k">int</span> fd, <span class="k">int</span> events, <span class="k">int</span> timeout_ms);</code></pre>
+<p>Waits until <code>fd</code> is ready for <code>EZ_IO_READ</code>, <code>EZ_IO_WRITE</code> or both, or <code>timeout_ms</code> passes (-1 for no limit). It returns the ready events, possibly with <code>EZ_IO_ERROR</code> for a hang-up; 0 when the time ran out; -1 on failure. In coroutine mode only the calling request waits; inline, the worker blocks in <code>poll()</code>. Database drivers are built on it, which is why they work in every mode. A timer, for example:</p>
+<pre><code><span class="k">int</span> fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+<span class="k">struct</span> itimerspec its = { .it_value = { 0, 300 * 1000000L } };   <span class="c">/* 300 ms */</span>
+timerfd_settime(fd, 0, &amp;its, NULL);
+ez_wait_fd(fd, EZ_IO_READ, 5000);
+close(fd);</code></pre>
+
+<h2 id="callbacks">Callbacks</h2>
+<pre><code><span class="k">typedef struct</span> job_call {
+    ez_res *res;
+    ez_defer *defer;
+} job_call;
+
+<span class="k">static void</span> got_rows(ez_req *req, ez_rows *rows, <span class="k">const char</span> *err, <span class="k">void</span> *ctx)
+{
+    job_call *call = ctx;
+    <span class="k">if</span> (!rows) {                       <span class="c">/* err says why */</span>
+        ez_defer_done(call-&gt;defer, -1);  <span class="c">/* sends 500 */</span>
+        <span class="k">return</span>;
+    }
+    <span class="k">for</span> (size_t i = 0; i &lt; ez_rows_count(rows); i++)
+        ez_res_out_str(call-&gt;res, ez_rows_text(rows, i, 0));
+    ez_defer_done(call-&gt;defer, 0);       <span class="c">/* sends the response */</span>
+}
+
+<span class="k">static int</span> jobs(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    job_call *call = ez_req_alloc(req, <span class="k">sizeof</span> *call);   <span class="c">/* lives as long as the request */</span>
+    <span class="k">if</span> (!call || !(call-&gt;defer = ez_res_defer(req)))
+        <span class="k">return</span> -1;
+    call-&gt;res = res;
+    <span class="k">if</span> (ez_db_query_cb(req, db, "SELECT title FROM jobs", NULL, 0, got_rows, call) != 0)
+        ez_defer_done(call-&gt;defer, -1);  <span class="c">/* once deferred, always finish it */</span>
+    <span class="k">return</span> 0;                            <span class="c">/* the response comes later */</span>
+}</code></pre>
+<ul>
+  <li><code>ez_res_defer(req)</code> keeps the request and response alive after the handler returns. The handler's return value then no longer counts.</li>
+  <li><code>ez_defer_done(defer, rc)</code> must be called exactly once. It sends the response, or 500 when <code>rc</code> is negative.</li>
+  <li>Middleware code after <code>ez_call_next()</code> runs when the handler returns, which is before a deferred response is finished.</li>
+  <li><code>ez_watch_fd(fd, events, fn, ctx)</code> calls <code>fn</code> from the event loop whenever <code>fd</code> is ready, until <code>ez_unwatch()</code>. It is for callback-style code and works in every mode. Watch callbacks run on the worker's own stack, so they must not wait.</li>
+</ul>
+
+<h2 id="choosing">Choosing</h2>
+<p>Start inline. Switch to coroutine mode when a slow request starts holding up others on the same worker: the change is one line in <code>setup</code>, and nothing else needs touching. Callbacks are rarely needed; they exist so code that already works that way fits in.</p>

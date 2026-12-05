@@ -269,7 +269,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_dev_app2 PRIVATE ez ez_flags)
   target_compile_definitions(ez_dev_app2 PRIVATE DEV_VERSION=2)
   add_executable(ez_dev_test tests/dev_test.c)
-  target_link_libraries(ez_dev_test PRIVATE ez_flags)
+  target_link_libraries(ez_dev_test PRIVATE ez ez_flags)
   add_test(NAME dev COMMAND ez_dev_test $<TARGET_FILE:ez_dev_app> $<TARGET_FILE:ez_dev_app2>)
   set_tests_properties(dev PROPERTIES TIMEOUT 120)
 

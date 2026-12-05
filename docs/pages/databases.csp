@@ -1,0 +1,129 @@
+@page "/databases"
+@layout layout
+<p>The database interface is part of ezweb; the drivers are add-on libraries, so a program links only the ones it uses. Two come with it: <strong>SQLite</strong> (<code>ez_sqlite</code>) and <strong>PostgreSQL</strong> (<code>ez_pg</code>). Queries are plain SQL with numbered parameters, and the same code works in every <a href="/run-modes">run mode</a>.</p>
+
+<h2 id="setup">Adding a database</h2>
+<pre><code><span class="k">#include</span> &lt;ez/db.h&gt;
+<span class="k">#include</span> &lt;ez/sqlite.h&gt;
+
+<span class="k">static</span> ez_db *db;
+
+<span class="k">static int</span> setup(ez_app *app)
+{
+    db = ez_db_add(app, ez_sqlite_driver(), "data/shop.db", 4);
+    <span class="k">if</span> (!db || ez_db_migrate(db, "migrations") != 0)
+        <span class="k">return</span> -1;
+    ...
+}</code></pre>
+<pre><code>target_link_libraries(myapp PRIVATE ez_sqlite ez_flags)   <span class="c"># or ez_pg</span></code></pre>
+<ul>
+  <li><code>ez_db_add(app, driver, conninfo, pool_size)</code>: each worker opens up to <code>pool_size</code> connections (1 to 64), as it needs them. In coroutine mode a query that finds them all busy waits for one; inline, it fails.</li>
+  <li><code>ez_db_set_timeout(db, ms)</code>: how long a query may run before it is abandoned and its connection closed. 30 s by default. Postgres also cancels it on the server.</li>
+  <li>Connections opened during <code>setup</code> (by migrations, say) are closed before the workers start, so no worker shares a connection with another.</li>
+</ul>
+
+<h2 id="queries">Queries</h2>
+<pre><code><span class="k">static int</span> job(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    ez_str id;
+    ez_req_param(req, "id", &amp;id);
+    ez_rows *rows = ez_db_query(req, db, "SELECT title, price FROM jobs WHERE id = $1",
+                                (ez_db_value[]){ ez_db_str(id) }, 1);
+    <span class="k">if</span> (!rows)
+        <span class="k">return</span> -1;                          <span class="c">/* why: ez_db_error(req) */</span>
+    <span class="k">if</span> (ez_rows_count(rows) == 0)
+        <span class="k">return</span> ez_res_error(res, 404);
+    ez_res_out(res, ez_rows_text(rows, 0, 0));
+    <span class="k">return</span> ez_res_out(res, ez_rows_float(rows, 0, 1));
+}</code></pre>
+<ul>
+  <li><strong>Parameters are <code>$1</code>, <code>$2</code>…</strong> in every driver, and always travel separately from the SQL, so a value from a request can never change what a statement does. Build values with <code>ez_db_int</code>, <code>ez_db_float</code>, <code>ez_db_bool</code>, <code>ez_db_text</code> (a C string; <code>NULL</code> gives SQL NULL), <code>ez_db_str</code> (an <code>ez_str</code>), <code>ez_db_blob</code> and <code>ez_db_null</code>.</li>
+  <li><code>ez_db_query</code> returns every row. The rows live as long as the request; with <code>req</code> <code>NULL</code> (in setup) they are yours to free with <code>ez_rows_free()</code>.</li>
+  <li><code>ez_db_exec</code> is for statements that change rows: it returns how many changed, or -1.</li>
+  <li>Reading results: <code>ez_rows_count</code>, <code>ez_rows_columns</code>, <code>ez_rows_name</code>, <code>ez_rows_col</code> (a column by name), <code>ez_rows_int</code>, <code>ez_rows_float</code>, <code>ez_rows_text</code>, <code>ez_rows_is_null</code>, <code>ez_rows_value</code>, <code>ez_rows_changes</code> and <code>ez_rows_last_id</code>. Asking for a row or column that doesn't exist gives 0, an empty string or <code>NULL</code>, never a crash.</li>
+  <li>A result bigger than the request's memory (<code>--request-memory</code>, 1 MiB by default) fails the query rather than the worker.</li>
+</ul>
+
+<h2 id="transactions">Transactions</h2>
+<pre><code><span class="k">if</span> (ez_db_begin(req, db) != 0)
+    <span class="k">return</span> -1;
+<span class="k">if</span> (ez_db_exec(req, db, "UPDATE stock SET qty = qty - 1 WHERE id = $1", (ez_db_value[]){ ez_db_int(id) }, 1) != 1 ||
+    ez_db_exec(req, db, "INSERT INTO sales (item) VALUES ($1)", (ez_db_value[]){ ez_db_int(id) }, 1) != 1) {
+    ez_db_rollback(req, db);
+    <span class="k">return</span> -1;
+}
+<span class="k">return</span> ez_db_commit(req, db);</code></pre>
+<p>After <code>ez_db_begin()</code>, every query the request makes on that database uses one connection, inside the transaction, until it commits or rolls back. A request that ends with a transaction still open has it rolled back.</p>
+
+<h2 id="migrations">Migrations</h2>
+<p><code>ez_db_migrate(db, "migrations")</code> applies the <code>.sql</code> files in a directory that haven't been applied yet, in name order (<code>001_jobs.sql</code>, <code>002_customers.sql</code>…), each in its own transaction, and records each in a table called <code>ez_migrations</code>. A file may hold several statements. Call it from <code>setup</code>: it runs before the workers start, so they always see the finished schema. A failing migration stops the server with the error in the log.</p>
+
+<h2 id="typed">Typed queries with ez_sqlc</h2>
+<p>Instead of writing SQL strings in handlers, you can name your queries in <code>.sql</code> files and have <code>ez_sqlc</code> turn each into a C function with typed parameters and a struct for its rows. With a schema, every query is checked at build time, so a misspelt column is a build error.</p>
+<span class="file">queries/shop.sql</span>
+<pre><code>-- name: job_by_id :one (id int)
+-- The job with this id.
+SELECT id, title, price FROM jobs WHERE id = $1;
+
+-- name: open_jobs :many (customer int)
+SELECT id, title FROM jobs WHERE customer_id = $1 AND NOT done ORDER BY id;
+
+-- name: add_job :exec (customer int, title text, price float?)
+INSERT INTO jobs (customer_id, title, price) VALUES ($1, $2, $3);
+
+-- name: job_totals :one (customer int)
+-- returns: jobs int, total float?
+SELECT count(*) AS jobs, sum(price) AS total FROM jobs WHERE customer_id = $1;</code></pre>
+<pre><code>ez_add_queries(myapp SCHEMA migrations QUERIES queries/shop.sql)   <span class="c"># gives myapp_queries.h</span></code></pre>
+<pre><code><span class="k">#include</span> "myapp_queries.h"
+
+job_by_id_row job;
+<span class="k">int</span> found = job_by_id(req, db, 42, &amp;job);         <span class="c">/* 1 found, 0 not found, -1 failed */</span>
+
+open_jobs_row *rows;
+<span class="k">long long</span> n = open_jobs(req, db, customer, &amp;rows);  <span class="c">/* how many, or -1 */</span>
+
+<span class="k">double</span> price = 12.5;
+add_job(req, db, customer, EZ_LIT("Hem trousers"), &amp;price);   <span class="c">/* float? is a pointer: NULL for NULL */</span></code></pre>
+<ul>
+  <li><code>:one</code> fills a row struct and returns 1, or 0 when there's no row; <code>:many</code> returns an array of rows (living as long as the request) and its length; <code>:exec</code> returns how many rows changed. All return -1 on failure.</li>
+  <li>Parameter types are <code>int</code>, <code>float</code>, <code>text</code>, <code>blob</code> and <code>bool</code>. A <code>?</code> after a type allows NULL: the parameter becomes a pointer, and a nullable result column gets a <code>_is_null</code> flag next to it.</li>
+  <li>Result column types come from the schema: <code>SCHEMA migrations</code> applies your migrations to an empty SQLite database at build time and prepares every query against it. Columns that are expressions say their type with <code>-- returns:</code>.</li>
+  <li>For SQL meant for Postgres, use <code>NO_CHECK</code> instead of <code>SCHEMA</code>. Nothing is checked then, and every column needs a <code>-- returns:</code> line.</li>
+  <li><code>ez_sqlc</code> is built when SQLite is installed on the build machine. When cross-compiling, build it natively and pass <code>-DEZ_SQLC=/path/to/ez_sqlc</code>.</li>
+</ul>
+
+<h2 id="sqlite">SQLite</h2>
+<p><code>ez_sqlite</code> is built when SQLite's headers are installed (<code>sudo apt install libsqlite3-dev</code>). <code>conninfo</code> is a file name, or a <code>file:</code> URI such as <code>file:data/shop.db?mode=ro</code> to open read-only. Each connection is opened with:</p>
+<ul>
+  <li><code>journal_mode=WAL</code>: readers don't wait for writers, and writers don't wait for readers;</li>
+  <li><code>synchronous=NORMAL</code>: safe with WAL; a power cut can lose the last commits but never corrupts the file;</li>
+  <li><code>foreign_keys=ON</code>, and a 5 s busy timeout, so a write waits for another writer before failing.</li>
+</ul>
+<p><code>ez_db_begin()</code> runs <code>BEGIN IMMEDIATE</code>, so a transaction takes the write lock when it starts and can't fail half-way for want of it. Inline, queries run on the worker's own thread. In coroutine mode and with callbacks each connection gets a thread of its own, so the worker carries on while a query runs. In-memory databases (<code>:memory:</code>) belong to one connection, so every connection in a pool would see a different, empty database: use a file. When the <a href="/sandbox">sandbox</a> is on, the database's directory is allowed automatically.</p>
+
+<h2 id="postgres">PostgreSQL</h2>
+<pre><code><span class="k">#include</span> &lt;ez/pg.h&gt;
+db = ez_db_add(app, ez_pg_driver(), "dbname=shop user=shop", 8);</code></pre>
+<p><code>ez_pg</code> speaks Postgres's wire protocol itself, so it needs no libpq, and works the socket directly with no extra threads. <code>conninfo</code> is libpq's <code>key=value</code> form, with values containing spaces in single quotes:</p>
+<table>
+  <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>host</code></td><td><code>/run/postgresql</code></td><td>A directory holding the Unix socket, or a host name or address for TCP</td></tr>
+    <tr><td><code>port</code></td><td>5432</td><td></td></tr>
+    <tr><td><code>dbname</code></td><td>the user name</td><td></td></tr>
+    <tr><td><code>user</code></td><td><code>$PGUSER</code>, or the user the server runs as</td><td></td></tr>
+    <tr><td><code>password</code></td><td><code>$PGPASSWORD</code></td><td>Needed for password, md5 and scram-sha-256 logins</td></tr>
+    <tr><td><code>connect_timeout</code></td><td>10</td><td>Seconds</td></tr>
+    <tr><td><code>application_name</code></td><td><code>ezweb</code></td><td>Shown in <code>pg_stat_activity</code></td></tr>
+    <tr><td><code>sslmode</code></td><td></td><td>TLS isn't available yet, so <code>disable</code>, <code>allow</code> and <code>prefer</code> all connect without it, and <code>require</code> and <code>verify-*</code> are refused rather than quietly connecting without it.</td></tr>
+  </tbody>
+</table>
+<ul>
+  <li>Logins: trust, peer (over the Unix socket), password, md5 and scram-sha-256. With SCRAM the server has to prove it knows the password too, so a server pretending to be yours is caught.</li>
+  <li>Integers go as <code>int8</code>, floats as <code>float8</code>, blobs as <code>bytea</code>, and text as "unknown", so Postgres reads it as whatever the statement needs. Results come back as text and are converted: integers, floats and booleans become numbers, <code>bytea</code> becomes a blob, and everything else (numeric, dates, json, uuid) stays text.</li>
+  <li><code>ez_rows_last_id()</code> is always 0: use <code>RETURNING id</code>.</li>
+</ul>
+
+<h2 id="drivers">Writing a driver</h2>
+<p>A driver is a table of functions written once, non-blocking, in <code>&lt;ez/db_driver.h&gt;</code>: <code>start()</code> sends a statement, <code>step()</code> moves it on as far as it can without waiting, and <code>fd()</code> and <code>events()</code> say what to wait for. ezweb then runs it every way an app can wait. The SQLite and Postgres add-ons are the examples to follow.</p>

@@ -62,7 +62,7 @@
         <span class="k">return</span> ez_res_redirect(res, 303, "/login");   <span class="c">/* the handler never runs */</span>
     <span class="k">return</span> ez_call_next(next);
 }</code></pre>
-<p>Add it after the middleware that loads the user. Real sessions arrive in milestone 4; until then, a check like this is only as strong as the cookie it reads.</p>
+<p>Add it after the middleware that loads the user. For most apps <a href="/security#protect"><code>ez_protect()</code></a> does this for you, with real sessions behind it; write your own when the rule is more than a path and a role.</p>
 
 <h3 id="timing">Timing</h3>
 <pre><code><span class="k">static int</span> timing(ez_req *req, ez_res *res, ez_next *next, <span class="k">void</span> *ctx)

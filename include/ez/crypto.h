@@ -4,7 +4,7 @@
  * signed cookies and the Postgres login; apps can use them to sign tokens or check webhooks.
  *
  * Not for storing passwords: PBKDF2-SHA256 is here because Postgres's SCRAM login needs it. Hash
- * passwords with Argon2id (the ez_auth add-on).
+ * passwords with Argon2id (the ez_password add-on, <ez/password.h>).
  */
 #ifndef EZ_CRYPTO_H
 #define EZ_CRYPTO_H

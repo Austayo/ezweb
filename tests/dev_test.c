@@ -6,6 +6,7 @@
  * Usage: ez_dev_test path/to/ez_dev_app path/to/ez_dev_app2 */
 #include "testlib.h"
 
+#include <ez/crypto.h>
 #include <sys/stat.h>
 
 static const char *build1, *build2;
@@ -133,6 +134,52 @@ static void test_script(void)
     resp_free(&r);
 }
 
+/* A strict Content-Security-Policy gets the script's hash, and 'self' for its socket, and nothing
+ * else changes. */
+static bool policy_is(const char *query, const char *want)
+{
+    char path[64], hash[64], expect[512];
+    snprintf(path, sizeof path, "/csp?p=%s", query);
+    resp r;
+    bool ok = get(path, &r) && r.status == 200 && body_has(&r, "<p>strict</p>");
+    const char *s = ok ? strstr(r.body, "<script>") : NULL;
+    const char *e = s ? strstr(s, "</script>") : NULL;
+    if (!s || !e) {
+        resp_free(&r);
+        return false;
+    }
+    s += strlen("<script>");
+    uint8_t h[EZ_SHA256_LEN];
+    ez_sha256(s, (size_t)(e - s), h);
+    char b64[EZ_BASE64_LEN(EZ_SHA256_LEN)];
+    ez_base64_encode(h, sizeof h, b64, false);
+    snprintf(hash, sizeof hash, "'sha256-%s'", b64);
+
+    /* "#" in want stands for the hash. */
+    size_t n = 0;
+    for (const char *p = want; *p && n + 64 < sizeof expect; p++)
+        n += (size_t)(*p == '#' ? snprintf(expect + n, sizeof expect - n, "%s", hash)
+                                : snprintf(expect + n, sizeof expect - n, "%c", *p));
+    const char *got = hdr(&r, "Content-Security-Policy");
+    ok = got && strcmp(got, expect) == 0;
+    if (!ok)
+        fprintf(stderr, "  policy %s: got \"%s\", wanted \"%s\"\n", query, got ? got : "(none)", expect);
+    snprintf(expect, sizeof expect, "script-src %s", hash); /* the report-only policy, every time */
+    got = hdr(&r, "Content-Security-Policy-Report-Only");
+    ok = ok && got && strcmp(got, expect) == 0;
+    resp_free(&r);
+    return ok;
+}
+
+static void test_csp(void)
+{
+    CHECK(policy_is("0", "default-src 'self'; script-src #; connect-src 'self'"));
+    CHECK(policy_is("1", "default-src 'none'; img-src 'self'; script-src #; connect-src 'self'"));
+    CHECK(policy_is("2", "script-src 'self' 'unsafe-inline'")); /* inline scripts run already */
+    CHECK(policy_is("3", "Script-Src-Elem 'nonce-abc' 'unsafe-inline' #; CONNECT-SRC https://api.example *"));
+    CHECK(policy_is("4", "img-src *"));
+}
+
 static void test_reload_on_static_change(void)
 {
     put_file("static/style.css", "body { color: red }\n");
@@ -226,6 +273,7 @@ int main(int argc, char **argv)
     CHECK(log_has("listening on 127.0.0.1")); /* --dev keeps to this machine unless told otherwise */
     CHECK(says("/version", "1\n"));
     RUN(test_script);
+    RUN(test_csp);
     CHECK(ws_open(&ws) && ws_read(&ws, boot, sizeof boot) == 0x81 && boot[0]);
     RUN(test_reload_on_static_change);
     RUN(test_restart_on_rebuild);

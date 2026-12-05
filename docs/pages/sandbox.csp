@@ -1,0 +1,46 @@
+@page "/sandbox"
+@layout layout
+<p>A bug in a handler, or in a library it calls, can let an attacker run code inside a worker. The sandbox limits what that code can then do: no running programs, no reading files the app doesn't use, no attaching to other processes. It is one line in <code>setup</code>, and costs nothing per request.</p>
+<pre><code><span class="k">#include</span> &lt;ez/sandbox.h&gt;
+
+<span class="k">static int</span> setup(ez_app *app)
+{
+    <span class="k">if</span> (ez_sandbox(app) != 0 ||
+        ez_sandbox_allow(app, "uploads", EZ_SANDBOX_WRITE) != 0 ||
+        ez_sandbox_allow(app, "templates/mail", EZ_SANDBOX_READ) != 0)
+        <span class="k">return</span> -1;
+    ...
+}</code></pre>
+<p>Each worker locks itself down as it starts, before it serves anything. The master isn't sandboxed: it has to start new workers and, in <a href="/dev">dev mode</a>, run the new build.</p>
+
+<h2 id="syscalls">System calls</h2>
+<p>A seccomp filter refuses, with <code>EPERM</code>, what a web worker never needs and an attacker would love:</p>
+<ul>
+  <li>running programs (<code>execve</code>) and starting processes (<code>fork</code>, and <code>clone</code> without <code>CLONE_THREAD</code>). Threads are fine, so database add-ons and password hashing keep working;</li>
+  <li><code>ptrace</code>, and reading or writing other processes' memory;</li>
+  <li>mounting, <code>chroot</code>, namespaces (<code>unshare</code>, <code>setns</code>) and opening files by handle;</li>
+  <li>loading kernel modules, BPF, perf events, keyrings, <code>io_uring</code>, <code>kexec</code>, reboot, swap and setting the clock.</li>
+</ul>
+<p>System calls for another architecture, such as 32-bit calls from a 64-bit process, kill the process: they are a classic way round filters.</p>
+
+<h2 id="files">Files</h2>
+<p>Landlock (Linux 5.13 and later) limits files to what you allow, plus what the C library needs: reading <code>/etc</code>, <code>/usr</code>, <code>/lib</code>, <code>/proc/self</code> and <code>/sys/devices/system/cpu</code>, and <code>/dev/null</code>, <code>/dev/zero</code>, <code>/dev/random</code> and <code>/dev/urandom</code>. Nothing may be executed.</p>
+<ul>
+  <li><code>ez_sandbox_allow(app, path, access)</code> lets workers use a folder and everything under it, or a single file. <code>EZ_SANDBOX_READ</code> reads files and lists folders; <code>EZ_SANDBOX_WRITE</code> also creates, writes, truncates, renames and deletes. Up to 32 paths. Relative paths are taken from the current directory when it's called, and a path that doesn't exist fails at startup, not later.</li>
+  <li>Static file mounts are readable automatically, and database add-ons allow their own files: for SQLite, the database's folder (read-only for <code>mode=ro</code>).</li>
+  <li>Files opened in <code>setup</code>, before the workers start, stay usable.</li>
+  <li>On Linux 6.12 and later, workers also can't send signals to processes outside their own, or connect to abstract Unix sockets that other programs listen on.</li>
+</ul>
+<p>Network connections aren't limited: database clients, DNS and calls to other services work as before.</p>
+
+<h2 id="more">And</h2>
+<ul>
+  <li>A worker can't gain privileges, even by running a setuid program (<code>no_new_privs</code>).</li>
+  <li>Other processes of the same user can't attach a debugger to a worker or read its memory, because it isn't "dumpable". That also means workers leave no core dumps.</li>
+</ul>
+
+<h2 id="kernels">Older kernels, and debugging</h2>
+<p>At startup the master logs what the workers get, such as <code>sandboxing workers: a seccomp filter and Landlock (ABI 6)</code>. On a kernel without Landlock, or one where it isn't turned on (it is listed in <code>/sys/kernel/security/lsm</code> when it is), workers get the seccomp filter alone and the log says so. A worker that can't apply the sandbox at all doesn't start.</p>
+<p><code>gdb</code> and <code>strace</code> need <code>ptrace</code>, which the sandbox refuses. Start the server with <code>--no-sandbox</code> to turn the whole thing off for that run, without changing the code.</p>
+<p>When something is refused, the call fails with <code>EPERM</code> or <code>EACCES</code> like any other failure, and the handler sees it as an error. If a handler that works with <code>--no-sandbox</code> fails without it, the path it uses probably needs an <code>ez_sandbox_allow()</code>.</p>
+<p>The seccomp filter is written for x86-64, aarch64 and 32-bit ARM. On any other architecture workers get Landlock alone, and the log warns about it.</p>

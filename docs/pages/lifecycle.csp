@@ -13,7 +13,7 @@
 <ul>
   <li>it can open files or read keys that only root can read;</li>
   <li>whatever it allocates is copied into every worker, so read-only tables built there cost nothing per request;</li>
-  <li>a change a worker makes to a global variable later is seen only by that worker. Keep shared state in the database, not in globals.</li>
+  <li>a change a worker makes to a global variable later is seen only by that worker. Sessions, rate limits and WebSocket topics live in shared memory and are seen by every worker; keep other shared state in the database, not in globals.</li>
 </ul>
 <p>All workers wait on the same listening socket. A new connection wakes exactly one of them (<code>EPOLLEXCLUSIVE</code>), and that worker keeps the connection until it closes.</p>
 
@@ -43,7 +43,7 @@
 <p>On a keep-alive connection the next request starts at <em>Parse</em>. Pipelined requests are answered in order. A connection is closed after 1,000 requests so long-lived clients are spread across workers over time.</p>
 
 <h2 id="memory">Memory</h2>
-<p>Every request has its own memory area (an <em>arena</em>), 1 MiB by default. The request's headers, parameters, decoded values and anything from <code>ez_req_alloc()</code> live there. When the response has been built, the whole area is released in one step. This means:</p>
+<p>Every request has its own memory area (an <em>arena</em>), 1 MiB by default (<code>--request-memory</code>). The request's headers, parameters, decoded values and anything from <code>ez_req_alloc()</code> live there. When the response has been built, the whole area is released in one step. This means:</p>
 <ul>
   <li>you never call <code>free()</code> on anything the framework gives you;</li>
   <li>a pointer into a request must not be kept after the handler returns, for example in a global;</li>
@@ -52,10 +52,10 @@
 <p>The response body has its own limit, 16 MiB. A body writer that would pass it returns -1, and the server sends 500.</p>
 
 <h2 id="blocking">Don't block</h2>
-<p>A worker serves all of its connections from one thread. While a handler runs, nothing else on that worker moves. Handlers and pages should only compute and write. In particular, avoid:</p>
+<p>A worker serves all of its connections from one thread. While a handler runs inline (the default), nothing else on that worker moves. Handlers and pages should only compute, write and make short waits, such as queries on a local SQLite file. In particular, avoid:</p>
 <ul>
   <li><code>sleep()</code>, waiting on locks held by other processes, or busy loops;</li>
-  <li>network calls to other services (milestone 3 adds asynchronous database access; other outgoing calls will follow the same pattern);</li>
+  <li>blocking network calls to other services: in <a href="/run-modes">coroutine mode</a>, wait for their sockets with <code>ez_wait_fd()</code> instead, so only that request waits;</li>
   <li>reading large files with <code>read()</code>: serve them with <code>ez_static</code> instead, which uses <code>sendfile</code> without blocking the loop.</li>
 </ul>
 
@@ -64,5 +64,5 @@
 <pre><code>2026-12-04T04:07:27.218Z master info  listening on 127.0.0.1 port 8080
 2026-12-04T04:07:27.219Z w0     info  started (pid 468)
 2026-12-04T04:07:27.219Z master info  started 2 worker(s)
-2026-12-04T04:07:31.840Z w1     info  127.0.0.1:51874 "GET /hello/world" 200 33 0.06ms</code></pre>
+2026-12-04T04:07:31.840Z w1     info  127.0.0.1 "GET /hello/world" 200 33 0.06ms</code></pre>
 <p>An access line has the client address, the method and target (control characters and quotes replaced with <code>?</code>), the status, the body size in bytes and the time taken. <code>-q</code> turns access lines off; <code>--log-level</code> sets how much else is logged.</p>

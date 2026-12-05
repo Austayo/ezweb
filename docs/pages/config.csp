@@ -13,9 +13,13 @@
     <tr><td><code>--max-conns N</code></td><td>1024</td><td>Open connections per worker. A worker at its limit stops accepting, and new connections go to the other workers or wait in the kernel's queue.</td></tr>
     <tr><td><code>--max-header-bytes N</code></td><td>16k</td><td>The request line plus all headers. Larger requests get 431.</td></tr>
     <tr><td><code>--max-body-bytes N</code></td><td>1m</td><td>The request body. Larger bodies get 413 before any app code runs.</td></tr>
+    <tr><td><code>--request-memory N</code></td><td>1m</td><td>Memory one request may use: <code>ez_req_alloc</code>, query results and everything else the request holds. A request that runs out gets an error (a query fails, an allocation returns <code>NULL</code>) rather than taking the worker down.</td></tr>
     <tr><td><code>--header-timeout MS</code></td><td>10000</td><td>Time a client has to send a request's headers.</td></tr>
     <tr><td><code>--keepalive-timeout MS</code></td><td>5000</td><td>How long an idle keep-alive connection stays open.</td></tr>
     <tr><td><code>--drain-timeout MS</code></td><td>10000</td><td>Time workers get to finish their requests when stopping or restarting.</td></tr>
+    <tr><td><code>--trust-proxy</code></td><td>off</td><td>Behind a reverse proxy on the same machine: for connections from a loopback address, take the client's address from the last <code>X-Forwarded-For</code> header (see <a href="/security#proxy">Security</a>).</td></tr>
+    <tr><td><code>--dev</code></td><td>off</td><td>Development: restart when the program is rebuilt, reload pages in the browser, debug logging, and bind <code>127.0.0.1</code> unless <code>--bind</code> is given. See <a href="/dev">Dev mode</a>.</td></tr>
+    <tr><td><code>--no-sandbox</code></td><td>off</td><td>Run workers without the <a href="/sandbox">sandbox</a> the app asked for, to debug them with <code>gdb</code> or <code>strace</code>.</td></tr>
     <tr><td><code>--log-level LEVEL</code></td><td><code>info</code></td><td><code>error</code>, <code>warn</code>, <code>info</code> or <code>debug</code>.</td></tr>
     <tr><td><code>-q</code>, <code>--quiet</code></td><td>off</td><td>No access log lines. Errors and warnings are still logged.</td></tr>
     <tr><td><code>-h</code>, <code>--help</code></td><td></td><td>Prints the options and exits.</td></tr>
@@ -29,9 +33,11 @@
   <tbody>
     <tr><td>Time to receive the body</td><td>30 s</td></tr>
     <tr><td>Time to write the response</td><td>30 s</td></tr>
-    <tr><td>Memory per request (<code>ez_req_alloc</code> and everything the request holds)</td><td>1 MiB</td></tr>
     <tr><td>Response body built in memory (files sent from a static directory aren't counted)</td><td>16 MiB</td></tr>
     <tr><td>Requests on one connection before it is closed</td><td>1,000</td></tr>
+    <tr><td>A WebSocket message to the server</td><td>the same as <code>--max-body-bytes</code></td></tr>
+    <tr><td>Messages queued for one WebSocket client</td><td>16 MiB</td></tr>
+    <tr><td>A quiet WebSocket</td><td>pinged after 30 s, dropped after 75 s</td></tr>
     <tr><td>Request headers</td><td>64</td></tr>
     <tr><td>Response headers set by the app</td><td>32</td></tr>
     <tr><td>Path segments in a request or route</td><td>32</td></tr>
@@ -66,5 +72,6 @@
   <li>HTTP/1.1 and HTTP/1.0, with keep-alive and pipelining. HTTP/2 and HTTP/3 aren't supported; a front-end proxy could provide them if they are ever needed.</li>
   <li>Request bodies with <code>Content-Length</code> or chunked encoding, and <code>Expect: 100-continue</code>.</li>
   <li>Requests that could be read two ways by a proxy and the server (both <code>Content-Length</code> and <code>Transfer-Encoding</code>, or two different lengths) are refused, which prevents request smuggling.</li>
-  <li>No HTTPS yet: milestone 4 adds it. Until then, use a VPN for remote access.</li>
+  <li>WebSockets (RFC 6455), on the same port; see <a href="/websockets">WebSockets</a>.</li>
+  <li>No HTTPS yet. Until it arrives, use a VPN for remote access, or an HTTPS reverse proxy on the same machine with <code>--trust-proxy</code>.</li>
 </ul>

@@ -290,6 +290,19 @@ static void test_view_and_items(void)
     CHECK(ez_req_item(&req, "a") == &n);
     CHECK(ez_req_item(&req, "b") == NULL);
     CHECK(ez_req_set_item(&req, "a", NULL) == 0 && req.nitems == 1);
+
+    /* C strings from slices, in request memory. */
+    ez_arena arena;
+    ez_arena_init(&arena, 4096);
+    req.arena = &arena;
+    char *s = ez_req_strdup(&req, (ez_str){ "hello world", 5 });
+    CHECK(s && strcmp(s, "hello") == 0);
+    s = ez_req_strdup(&req, (ez_str){ NULL, 0 });
+    CHECK(s && s[0] == '\0');
+    char big[5000];
+    memset(big, 'x', sizeof big);
+    CHECK(ez_req_strdup(&req, (ez_str){ big, sizeof big }) == NULL); /* past the limit */
+    ez_arena_free(&arena);
 }
 
 /* ---- ez_cspc errors ---- */

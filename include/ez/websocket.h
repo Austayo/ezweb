@@ -38,7 +38,8 @@ typedef struct ez_ws ez_ws;
 typedef struct ez_ws_events {
     /* Once the connection is open. May be NULL. */
     void (*open)(ez_ws *ws);
-    /* A complete message: text (checked to be UTF-8) or binary. data is valid during the call. */
+    /* A complete message: text (checked to be UTF-8) or binary. data is valid during the call.
+     * Messages may be up to --max-body-bytes long; a bigger one closes the connection (1009). */
     void (*message)(ez_ws *ws, const char *data, size_t len, bool text);
     /* When the connection has gone, with the close code (1000 normal, 1001 going away, 1006 lost
      * without a closing handshake, ...). ws is freed afterwards. Runs on the worker's own stack, so
@@ -67,7 +68,7 @@ const char *ez_ws_client_ip(const ez_ws *ws);
 const char *ez_ws_protocol(const ez_ws *ws);
 
 /* Queues a message. Returns 0, or -1 when the connection is closing or the client has fallen so far
- * behind that its queue is full (--max-response-bytes worth). */
+ * behind that its queue is full (16 MiB, the same limit as a response). */
 int ez_ws_send(ez_ws *ws, const void *data, size_t len, bool text);
 int ez_ws_send_text(ez_ws *ws, const char *text);
 /* Starts the closing handshake with code (1000 for a normal close) and a short reason (may be

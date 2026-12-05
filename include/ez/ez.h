@@ -118,6 +118,9 @@ bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out);
 const char *ez_req_client_ip(ez_req *req);
 /* Memory that lasts until the response has been built. NULL past the per-request limit. */
 void *ez_req_alloc(ez_req *req, size_t size);
+/* A NUL-terminated copy of s in the same memory, for functions that take a C string (a form
+ * field for ez_sign_in(), say). NULL past the per-request limit. */
+char *ez_req_strdup(ez_req *req, ez_str s);
 /* A small per-request store for passing data from middleware to handlers and pages. Keys are
  * compared as strings; the key and value must stay valid for the whole request (string literals,
  * or memory from ez_req_alloc). At most 8 keys. ez_req_set_item returns 0, or -1 when full. */
