@@ -419,6 +419,9 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     pid_t retiring[MAX_RETIRING];
     size_t nretiring = 0;
 
+    if (ez_pubsub_setup(cfg.workers) != 0)
+        ez_log(EZ_LOG_WARN, "can't set up publishing between workers; ez_ws_publish() reaches one worker only");
+
     uint64_t now = ez_now_ms();
     for (unsigned i = 0; i < cfg.workers; i++) {
         slots[i].pid = spawn_worker(&cfg, &app, lfd, i);
@@ -522,6 +525,7 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     }
 
     close(lfd);
+    ez_pubsub_free();
     ez_app_free(&app);
     ez_log(EZ_LOG_INFO, "stopped");
     return 0;

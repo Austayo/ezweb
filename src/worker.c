@@ -28,12 +28,18 @@
 #define OUT_HEAD_MAX    (64 * 1024)
 #define BODY_KEEP_BYTES (64 * 1024)
 #define SENDFILE_CHUNK  (1 << 20)
+#define WS_PING_MS       30000 /* ping a WebSocket client that has been quiet this long */
+#define WS_IDLE_MS       75000 /* and give up on it after this long */
+#define WS_CLOSE_WAIT_MS 5000  /* how long to wait for the client's half of a closing handshake */
 
 /* C_HANDLING: a handler is waiting (coroutine mode) or has deferred its response. */
-enum conn_state { C_READING, C_HANDLING, C_WRITING, C_LINGER, C_CLOSED };
+enum conn_state { C_READING, C_HANDLING, C_WRITING, C_LINGER, C_WS, C_CLOSED };
 
 /* What an epoll event belongs to. Every structure used as an epoll tag starts with its kind. */
-enum src_kind { SRC_LISTEN = 1, SRC_SIGNAL, SRC_CONN, SRC_WAITER, SRC_WATCH };
+enum src_kind { SRC_LISTEN = 1, SRC_SIGNAL, SRC_CONN, SRC_WAITER, SRC_WATCH, SRC_PUBSUB };
+
+/* What a WebSocket callback running in a task's coroutine is for. */
+enum { WS_EV_OPEN = 1, WS_EV_MESSAGE };
 
 struct conn;
 
@@ -52,6 +58,7 @@ typedef struct task {
     bool queued;
     struct task *resume_next; /* coroutines woken by ez_worker_resume_soon() */
     bool resume_queued;
+    int ws_event; /* WS_EV_*: the WebSocket callback its coroutine runs */
 } task;
 
 /* A coroutine waiting in ez_wait_fd(). It lives on that coroutine's stack. */
@@ -95,6 +102,7 @@ typedef struct conn {
     int file_fd;
     off_t file_off, file_end;
     task t;
+    ez_ws *ws; /* after ez_ws_accept(); the connection is a WebSocket once its 101 has gone */
     size_t in_len;
     char in[READ_BUF_SIZE]; /* bytes read but not yet parsed (pipelined requests) */
 } conn;
@@ -116,10 +124,11 @@ typedef struct worker {
     task *ready_head, *ready_tail;
     task *resume_head, *resume_tail;
     struct ez_watch *dead_watches;
+    ez_ws *ws_dirty; /* WebSockets with output to flush */
 } worker;
 
 /* Epoll tags for the listening socket and the signalfd. */
-static int listen_tag = SRC_LISTEN, signal_tag = SRC_SIGNAL;
+static int listen_tag = SRC_LISTEN, signal_tag = SRC_SIGNAL, pubsub_tag = SRC_PUBSUB;
 
 /* The worker running in this process, for ez_wait_fd() and ez_watch_fd(). */
 static worker *the_worker;
@@ -130,6 +139,8 @@ bool ez_in_worker(void)
 }
 
 static void process_input(worker *w, conn *c);
+static void ws_begin(worker *w, conn *c);
+static void ws_unlink_dirty(worker *w, ez_ws *ws);
 
 static const char *http_date(worker *w)
 {
@@ -204,6 +215,18 @@ static void conn_close(worker *w, conn *c)
     if (c->file_fd >= 0) {
         close(c->file_fd);
         c->file_fd = -1;
+    }
+    if (c->ws) {
+        ez_ws *ws = c->ws;
+        c->ws = NULL;
+        ws_unlink_dirty(w, ws);
+        ws->conn = NULL;
+        if (ws->opened) {
+            ez_ws_unlink(ws);
+            if (ws->ev.close)
+                ws->ev.close(ws, ws->close_received || ws->close_sent ? ws->close_code : 1006);
+        }
+        ez_ws_free(ws);
     }
     conn_list_remove(w, c);
     w->nconns--;
@@ -375,6 +398,10 @@ static void response_finished(worker *w, conn *c)
     c->out_off = c->body_off = 0;
     c->body_pending = false;
 
+    if (c->ws) {
+        ws_begin(w, c);
+        return;
+    }
     if (!c->keep_alive || w->draining) {
         start_linger(w, c);
         return;
@@ -486,6 +513,10 @@ static void complete_request(worker *w, conn *c, bool async)
     ez_req *req = &t->req;
     ez_res *res = &t->res;
 
+    if (c->ws && !(res->upgrade && res->status == 101)) {
+        ez_ws_free(c->ws); /* the handler failed after accepting: it never opened */
+        c->ws = NULL;
+    }
     c->served++;
     bool keep = req->keep_alive && !t->force_close && !res->close && !w->draining &&
                 c->served < w->cfg->max_requests_per_conn && !ez_http_parser_is_upgrade(&c->parser);
@@ -553,6 +584,10 @@ static void pipeline_done(ez_pipeline *p)
 }
 
 static void resume_task(worker *w, task *t);
+static void ws_flush(worker *w, conn *c);
+static void ws_read(worker *w, conn *c);
+static void ws_event_done(conn *c, int kind);
+static void ws_process(worker *w, conn *c);
 
 void ez_worker_resume_soon(ez_coro *coro)
 {
@@ -577,7 +612,7 @@ static void run_ready(worker *w)
         if (!w->resume_head)
             w->resume_tail = NULL;
         t->resume_queued = false;
-        if (t->coro && t->conn->state == C_HANDLING)
+        if (t->coro && (t->conn->state == C_HANDLING || t->conn->state == C_WS))
             resume_task(w, t);
     }
     while (w->ready_head) {
@@ -590,6 +625,14 @@ static void run_ready(worker *w)
             continue; /* its coroutine is still unwinding; resume_task() sends it */
         complete_request(w, t->conn, true);
     }
+    while (w->ws_dirty) {
+        ez_ws *ws = w->ws_dirty;
+        w->ws_dirty = ws->dirty_next;
+        ws->dirty = false;
+        conn *c = ws->conn;
+        if (c && c->state == C_WS)
+            ws_flush(w, c);
+    }
 }
 
 /* Carries on with a request whose coroutine was waiting. */
@@ -599,6 +642,11 @@ static void resume_task(worker *w, task *t)
         return; /* waiting again */
     ez_coro_free(t->coro);
     t->coro = NULL;
+    if (t->conn->state == C_WS) { /* a WebSocket callback finished */
+        ws_event_done(t->conn, t->ws_event);
+        ws_process(w, t->conn);
+        return;
+    }
     if (t->p.done)
         complete_request(w, t->conn, true);
     /* else the handler deferred its response: ez_defer_done() sends it */
@@ -751,10 +799,205 @@ static void conn_event(worker *w, conn *c, uint32_t events)
         if (events & (EPOLLIN | EPOLLHUP))
             linger_read(w, c);
         break;
+    case C_WS:
+        if (events & EPOLLOUT)
+            ws_flush(w, c);
+        if (c->state == C_WS && (events & (EPOLLIN | EPOLLHUP)) && !c->ws->busy)
+            ws_read(w, c);
+        break;
     case C_HANDLING:
     case C_CLOSED:
         break;
     }
+}
+
+/* ---- WebSockets ---- */
+
+int ez_worker_ws_attach(ez_req *req, ez_ws *ws)
+{
+    worker *w = the_worker;
+    task *t = req && req->pipeline ? req->pipeline->owner : NULL;
+    if (!w || !t || !t->conn || t->conn->ws)
+        return -1;
+    ws->max_message = w->cfg->limits.max_body_bytes > 125 ? w->cfg->limits.max_body_bytes : 125;
+    ez_buf_init(&ws->msg, ws->max_message);
+    ez_buf_init(&ws->out, w->cfg->max_response_bytes);
+    ws->conn = t->conn;
+    t->conn->ws = ws;
+    return 0;
+}
+
+void ez_worker_ws_wake(ez_ws *ws)
+{
+    worker *w = the_worker;
+    if (!w || !ws || ws->dirty || !ws->conn)
+        return;
+    ws->dirty = true;
+    ws->dirty_next = w->ws_dirty;
+    w->ws_dirty = ws;
+}
+
+static void ws_unlink_dirty(worker *w, ez_ws *ws)
+{
+    if (!ws->dirty)
+        return;
+    for (ez_ws **pp = &w->ws_dirty; *pp; pp = &(*pp)->dirty_next) {
+        if (*pp == ws) {
+            *pp = ws->dirty_next;
+            break;
+        }
+    }
+    ws->dirty = false;
+}
+
+/* Picks what to wait for, and closes the connection once both closing frames have gone (or ours
+ * has, after a protocol error): the server closes the TCP connection first. */
+static void ws_update(worker *w, conn *c)
+{
+    if (c->state != C_WS)
+        return;
+    ez_ws *ws = c->ws;
+    bool pending = ws->out_off < ws->out.len;
+    if (ws->close_sent && ws->read_done && !pending) {
+        conn_close(w, c);
+        return;
+    }
+    uint64_t now = ez_now_ms();
+    if (ws->close_sent && !ws->read_done && c->deadline > now + WS_CLOSE_WAIT_MS)
+        c->deadline = now + WS_CLOSE_WAIT_MS;
+    uint32_t ev = (!ws->busy && !ws->read_done ? EPOLLIN : 0u) | (pending ? EPOLLOUT : 0u);
+    if (ev == 0)
+        unregister_conn(w, c);
+    else
+        set_events(w, c, ev);
+}
+
+static void ws_flush(worker *w, conn *c)
+{
+    ez_ws *ws = c->ws;
+    while (ws->out_off < ws->out.len) {
+        ssize_t n = write(c->fd, ws->out.data + ws->out_off, ws->out.len - ws->out_off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            conn_close(w, c);
+            return;
+        }
+        ws->out_off += (size_t)n;
+    }
+    if (ws->out_off == ws->out.len) {
+        ez_buf_trim(&ws->out, BODY_KEEP_BYTES);
+        ws->out_off = 0;
+    }
+    ws_update(w, c);
+}
+
+static void ws_call(conn *c, int kind)
+{
+    ez_ws *ws = c->ws;
+    if (kind == WS_EV_OPEN) {
+        if (ws->ev.open)
+            ws->ev.open(ws);
+    } else {
+        ws->ev.message(ws, ws->msg.data, ws->msg.len, ws->msg_op == 1);
+    }
+}
+
+static void run_ws_event(void *arg)
+{
+    task *t = arg;
+    ws_call(t->conn, t->ws_event);
+}
+
+static void ws_event_done(conn *c, int kind)
+{
+    c->ws->busy = false;
+    if (kind == WS_EV_MESSAGE)
+        ez_ws_message_done(c->ws);
+}
+
+/* Runs the open or message callback; in coroutine mode on a stack of its own, so it may wait.
+ * Returns false while it's waiting: resume_task() finishes it. */
+static bool ws_dispatch(worker *w, conn *c, int kind)
+{
+    task *t = &c->t;
+    if (w->app->run_mode == EZ_RUN_COROUTINE) {
+        t->ws_event = kind;
+        t->coro = ez_coro_new(w->app->stack_size, run_ws_event, t);
+        if (t->coro) {
+            c->ws->busy = true;
+            if (!ez_coro_resume(t->coro))
+                return false;
+            ez_coro_free(t->coro);
+            t->coro = NULL;
+            ws_event_done(c, kind);
+            return true;
+        }
+        ez_log(EZ_LOG_WARN, "no memory for a stack; running a WebSocket callback inline");
+    }
+    ws_call(c, kind);
+    ws_event_done(c, kind);
+    return true;
+}
+
+/* Hands buffered input to the frame reader, one message at a time. */
+static void ws_process(worker *w, conn *c)
+{
+    while (c->state == C_WS && !c->ws->busy) {
+        size_t used = 0;
+        int r = ez_ws_parse(c->ws, (const uint8_t *)c->in, c->in_len, &used);
+        if (used) {
+            memmove(c->in, c->in + used, c->in_len - used);
+            c->in_len -= used;
+        }
+        if (r != EZ_WS_MESSAGE || !ws_dispatch(w, c, WS_EV_MESSAGE))
+            break;
+    }
+    ws_update(w, c);
+}
+
+static void ws_read(worker *w, conn *c)
+{
+    for (int i = 0; i < 8 && c->state == C_WS && !c->ws->busy && !c->ws->read_done; i++) {
+        if (c->in_len == sizeof c->in)
+            break; /* can't happen: frames are consumed as they arrive */
+        ssize_t n = read(c->fd, c->in + c->in_len, sizeof c->in - c->in_len);
+        if (n > 0) {
+            uint64_t now = ez_now_ms();
+            c->in_len += (size_t)n;
+            c->deadline = now + WS_IDLE_MS;
+            c->ws->ping_at = now + WS_PING_MS;
+            ws_process(w, c);
+            continue;
+        }
+        if (n == 0) {
+            conn_close(w, c); /* gone without a closing handshake */
+            return;
+        }
+        if (errno == EINTR)
+            continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            conn_close(w, c);
+        return;
+    }
+}
+
+/* The 101 has gone: from here on the connection speaks WebSocket. */
+static void ws_begin(worker *w, conn *c)
+{
+    ez_ws *ws = c->ws;
+    uint64_t now = ez_now_ms();
+    c->state = C_WS;
+    c->deadline = now + WS_IDLE_MS;
+    ws->ping_at = now + WS_PING_MS;
+    ws->opened = true;
+    ez_ws_link(ws);
+    if (ws_dispatch(w, c, WS_EV_OPEN))
+        ws_process(w, c); /* frames that came right behind the handshake */
+    else
+        ws_update(w, c);
 }
 
 /* ---- Waiting on file descriptors ---- */
@@ -902,6 +1145,18 @@ static void check_timeouts(worker *w, uint64_t now)
     conn *c = w->conns;
     while (c) {
         conn *next = c->next;
+        if (c->state == C_WS) {
+            if (!c->ws->busy) {
+                if (now >= c->deadline) {
+                    conn_close(w, c);
+                } else if (!c->ws->close_sent && now >= c->ws->ping_at) {
+                    ez_ws_ping(c->ws);
+                    c->ws->ping_at = now + WS_PING_MS;
+                }
+            }
+            c = next;
+            continue;
+        }
         if (now >= c->deadline && c->state != C_HANDLING) {
             if (c->state == C_READING && c->parser.in_message)
                 ez_log(EZ_LOG_DEBUG, "%s: request timed out", c->peer);
@@ -935,6 +1190,8 @@ static void begin_drain(worker *w)
             on_readable(w, c);
             if (c->state == C_READING && !c->parser.in_message)
                 conn_close(w, c);
+        } else if (c->state == C_WS && !c->ws->close_sent) {
+            ez_ws_close(c->ws, 1001, "the server is restarting");
         }
         c = next;
     }
@@ -975,6 +1232,12 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
     }
     struct epoll_event se = { .events = EPOLLIN, .data.ptr = &signal_tag };
     epoll_ctl(w.ep, EPOLL_CTL_ADD, w.sfd, &se);
+    ez_pubsub_start(idx);
+    int pfd = ez_pubsub_fd(idx);
+    if (pfd >= 0) {
+        struct epoll_event pe = { .events = EPOLLIN, .data.ptr = &pubsub_tag };
+        epoll_ctl(w.ep, EPOLL_CTL_ADD, pfd, &pe);
+    }
     resume_accept(&w);
     ez_log(EZ_LOG_INFO, "started (pid %d)", (int)getpid());
 
@@ -994,6 +1257,7 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
             switch (*(const int *)tag) {
             case SRC_LISTEN: accept_ready(&w); break;
             case SRC_SIGNAL: handle_signals(&w); break;
+            case SRC_PUBSUB: ez_pubsub_poll(); break;
             case SRC_CONN: conn_event(&w, (conn *)tag, events[i].events); break;
             case SRC_WAITER: wake_waiter(&w, (waiter *)tag, from_epoll(events[i].events)); break;
             case SRC_WATCH: {
@@ -1014,6 +1278,8 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
 
         if (now >= next_tick) {
             check_timeouts(&w, now);
+            ez_pubsub_poll(); /* in case another process took this slot's wake-up */
+            run_ready(&w);
             resume_accept(&w);
             free_dead(&w);
             next_tick = now + TICK_MS;

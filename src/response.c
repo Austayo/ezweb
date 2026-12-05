@@ -127,6 +127,7 @@ void ez_res_reset_for_error(ez_res *res, int status)
         if (ez_str_ieq_cstr(res->headers[i].name, "content-type"))
             res->has_content_type = true;
     res->failed = false;
+    res->upgrade = false;
     res->status = status;
     res->error_page = status >= 400;
     ez_buf_reset(res->body);
@@ -155,6 +156,7 @@ int ez_res_redirect(ez_res *res, int status, const char *location)
     }
     res->status = status;
     res->failed = false;
+    res->upgrade = false;
     res->error_page = false;
     res->finished = true;
     ez_buf_reset(res->body);
@@ -289,7 +291,9 @@ int ez_res_serialize_head(const ez_res *res, ez_buf *out, bool keep_alive, unsig
         if (!res->has_content_type)
             rc |= ez_buf_puts(out, "Content-Type: text/plain; charset=utf-8\r\n");
     }
-    if (!keep_alive)
+    if (res->upgrade && res->status == 101)
+        rc |= ez_buf_puts(out, "Connection: Upgrade\r\nUpgrade: websocket\r\n");
+    else if (!keep_alive)
         rc |= ez_buf_puts(out, "Connection: close\r\n");
     else if (http_minor == 0)
         rc |= ez_buf_puts(out, "Connection: keep-alive\r\n");

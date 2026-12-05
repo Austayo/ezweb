@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <strings.h>
 
 ez_method ez_req_method(const ez_req *req)
 {
@@ -198,10 +199,17 @@ static const char *forwarded_for(ez_req *req)
     return NULL;
 }
 
+/* --trust-proxy is on and the request came from this machine, so its X-Forwarded-* headers count. */
+static bool from_trusted_proxy(const ez_req *req)
+{
+    const char *peer = req->peer ? req->peer : "";
+    return req->trust_proxy && (strncmp(peer, "127.", 4) == 0 || strcmp(peer, "::1") == 0);
+}
+
 const char *ez_req_client_ip(ez_req *req)
 {
     const char *peer = req->peer ? req->peer : "";
-    if (req->trust_proxy && (strncmp(peer, "127.", 4) == 0 || strcmp(peer, "::1") == 0)) {
+    if (from_trusted_proxy(req)) {
         const char *fwd = forwarded_for(req);
         if (fwd)
             return fwd;
@@ -291,4 +299,28 @@ int ez_req_split_path(ez_req *req)
         p = slash + 1; /* a trailing slash gives a final empty segment */
     }
     return 0;
+}
+
+/* True when origin ("scheme://host[:port]") names the host the request was sent to. */
+bool ez_req_same_origin(const ez_req *req, ez_str origin)
+{
+    const char *sep = NULL;
+    for (size_t i = 0; i + 2 < origin.len; i++) {
+        if (origin.ptr[i] == ':' && origin.ptr[i + 1] == '/' && origin.ptr[i + 2] == '/') {
+            sep = origin.ptr + i + 3;
+            break;
+        }
+    }
+    if (!sep)
+        return false; /* "null", from a sandboxed frame or a privacy-preserving redirect */
+    ez_str host = { sep, (size_t)(origin.ptr + origin.len - sep) };
+    ez_str h;
+    if (ez_req_header(req, "Host", &h) && h.len == host.len && strncasecmp(h.ptr, host.ptr, h.len) == 0)
+        return true;
+    /* Behind a trusted proxy that rewrites Host, the original host comes in X-Forwarded-Host. */
+    if (from_trusted_proxy(req) &&
+        ez_req_header(req, "X-Forwarded-Host", &h) && h.len == host.len &&
+        strncasecmp(h.ptr, host.ptr, h.len) == 0)
+        return true;
+    return false;
 }

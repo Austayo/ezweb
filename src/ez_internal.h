@@ -3,6 +3,7 @@
 #define EZ_INTERNAL_H
 
 #include "ez/ez.h"
+#include "ez/websocket.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -220,6 +221,10 @@ struct ez_req {
     struct ez_sec_req *sec;   /* session and CSRF state (security.c), made when first needed */
 };
 
+/* True when origin (an Origin header: "scheme://host[:port]") names the host the request was sent
+ * to: its Host header, or X-Forwarded-Host from a trusted proxy (--trust-proxy). */
+bool ez_req_same_origin(const ez_req *req, ez_str origin);
+
 /* Runs and forgets the request's ez_req_on_end() functions, newest first. */
 void ez_req_run_on_end(ez_req *req);
 
@@ -240,6 +245,7 @@ struct ez_res {
     bool finished;   /* a redirect or error replaced the response; layouts are skipped */
     bool error_page; /* the body is a standard error page the status page handler may replace */
     size_t nkeep;    /* headers set by middleware before the handler ran; errors keep these */
+    bool upgrade;    /* a 101 switching the connection to WebSocket (ez_ws_accept) */
     ez_arena *arena;
 };
 
@@ -346,6 +352,67 @@ struct ez_next {
  * the status page handler write error bodies. When the handler deferred its response, p->done
  * stays false until ez_defer_done(), which then finishes the response and calls p->on_done. */
 void ez_pipeline_run(ez_pipeline *p);
+
+/* ---- WebSockets: the protocol is in websocket.c, the connection side in worker.c ---- */
+#define EZ_WS_MAX_TOPICS 8
+struct ez_ws {
+    ez_ws_events ev;
+    void *ctx;
+    void *conn; /* the worker's connection; NULL once it has gone */
+    char client_ip[64];
+    char protocol[64];
+    size_t max_message;
+    /* Reading frames */
+    bool in_frame, frame_fin;
+    uint8_t frame_op;
+    uint64_t frame_left;
+    uint8_t mask[4];
+    unsigned mask_pos;
+    uint8_t msg_op; /* 1 text, 2 binary: a message is being put together */
+    ez_buf msg;
+    uint8_t ctl[125];
+    size_t ctl_len;
+    /* Writing: whole frames, queued */
+    ez_buf out;
+    size_t out_off;
+    /* State */
+    bool opened;         /* the open callback has run, so the close callback will */
+    bool close_sent;     /* our close frame is queued */
+    bool close_received; /* the client's close frame arrived */
+    bool read_done;      /* nothing more will be read: closed, or a protocol error */
+    int close_code;      /* for the close callback */
+    bool busy;           /* a callback is running in a coroutine */
+    uint64_t ping_at;    /* when to ping a quiet client */
+    bool dirty;          /* has output to flush; on the worker's list */
+    struct ez_ws *dirty_next;
+    struct ez_ws *prev, *next; /* this process's open WebSockets */
+    char topics[EZ_WS_MAX_TOPICS][64];
+    size_t ntopics;
+};
+
+enum { EZ_WS_MORE = 0, EZ_WS_MESSAGE, EZ_WS_STOP };
+/* Reads frames from p. Answers pings and closes itself. Returns EZ_WS_MESSAGE when ws->msg holds a
+ * whole message (deliver it, then call ez_ws_message_done), EZ_WS_STOP when there's nothing more to
+ * read, or EZ_WS_MORE when it needs more input. *used says how much of p it took. */
+int ez_ws_parse(ez_ws *ws, const uint8_t *p, size_t n, size_t *used);
+void ez_ws_message_done(ez_ws *ws);
+int ez_ws_ping(ez_ws *ws);
+void ez_ws_link(ez_ws *ws);   /* onto the list ez_ws_each() and topics use */
+void ez_ws_unlink(ez_ws *ws);
+void ez_ws_free(ez_ws *ws);
+bool ez_utf8_valid(const uint8_t *s, size_t n);
+/* worker.c: ties ws to the connection the request came on, to switch over after the 101. */
+int ez_worker_ws_attach(ez_req *req, ez_ws *ws);
+/* worker.c: ws has output; flush it from the event loop. */
+void ez_worker_ws_wake(ez_ws *ws);
+
+/* Publishing between workers: a ring in shared memory and an eventfd per worker slot, made by the
+ * master before it forks. */
+int ez_pubsub_setup(unsigned workers);
+void ez_pubsub_free(void);
+int ez_pubsub_fd(unsigned idx); /* the eventfd that wakes worker idx; -1 if none */
+void ez_pubsub_start(unsigned idx);
+void ez_pubsub_poll(void); /* delivers what's been published since the last call */
 
 /* ---- Processes ---- */
 extern pid_t ez_master_pid;

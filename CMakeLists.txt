@@ -70,6 +70,7 @@ add_library(ez STATIC
   src/crypto.c
   src/db.c
   src/security.c
+  src/websocket.c
   src/worker.c
   src/master.c)
 target_include_directories(ez PUBLIC include PRIVATE src)
@@ -113,6 +114,10 @@ if(EZ_FUZZ)
   target_include_directories(fuzz_http PRIVATE src)
   target_link_libraries(fuzz_http PRIVATE ez ez_flags)
   target_link_options(fuzz_http PRIVATE -fsanitize=fuzzer)
+  add_executable(fuzz_ws fuzz/fuzz_ws.c)
+  target_include_directories(fuzz_ws PRIVATE src)
+  target_link_libraries(fuzz_ws PRIVATE ez ez_flags)
+  target_link_options(fuzz_ws PRIVATE -fsanitize=fuzzer)
   if(LLHTTP_FOUND)
     add_executable(fuzz_diff fuzz/fuzz_diff.c fuzz/ref_llhttp.c)
     target_include_directories(fuzz_diff PRIVATE src)
@@ -234,6 +239,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_security_test PRIVATE ez_flags)
   add_test(NAME security COMMAND ez_security_test $<TARGET_FILE:ez_security_app>)
   set_tests_properties(security PROPERTIES TIMEOUT 120)
+
+  # WebSockets: framing, closing, publishing across workers, waiting callbacks.
+  add_executable(ez_ws_app tests/ws_app.c)
+  target_link_libraries(ez_ws_app PRIVATE ez ez_flags)
+  add_executable(ez_ws_test tests/ws_test.c)
+  target_link_libraries(ez_ws_test PRIVATE ez_flags)
+  add_test(NAME websocket COMMAND ez_ws_test $<TARGET_FILE:ez_ws_app>)
+  set_tests_properties(websocket PROPERTIES TIMEOUT 120)
 
   if(TARGET ez_password)
     add_executable(ez_password_app tests/password_app.c)

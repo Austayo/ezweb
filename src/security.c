@@ -729,38 +729,13 @@ static const uint8_t *csrf_sid(ez_req *req)
     return r && r->active ? r->sid : NULL;
 }
 
-/* True when origin ("scheme://host[:port]") names the host the request was sent to. */
-static bool origin_matches(const ez_req *req, ez_str origin)
-{
-    const char *sep = NULL;
-    for (size_t i = 0; i + 2 < origin.len; i++) {
-        if (origin.ptr[i] == ':' && origin.ptr[i + 1] == '/' && origin.ptr[i + 2] == '/') {
-            sep = origin.ptr + i + 3;
-            break;
-        }
-    }
-    if (!sep)
-        return false; /* "null", from a sandboxed frame or a privacy-preserving redirect */
-    ez_str host = { sep, (size_t)(origin.ptr + origin.len - sep) };
-    ez_str h;
-    if (ez_req_header(req, "Host", &h) && h.len == host.len && strncasecmp(h.ptr, host.ptr, h.len) == 0)
-        return true;
-    /* Behind a trusted proxy that rewrites Host, the original host comes in X-Forwarded-Host. */
-    const char *peer = req->peer ? req->peer : "";
-    if (req->trust_proxy && (strncmp(peer, "127.", 4) == 0 || strcmp(peer, "::1") == 0) &&
-        ez_req_header(req, "X-Forwarded-Host", &h) && h.len == host.len &&
-        strncasecmp(h.ptr, host.ptr, h.len) == 0)
-        return true;
-    return false;
-}
-
 static const char *csrf_problem(ez_req *req, const struct ez_security *sec, struct ez_sec_req *r,
                                 bool had_cookie)
 {
     ez_str v;
     if (ez_req_header(req, "Sec-Fetch-Site", &v) && ez_str_ieq(v, "cross-site"))
         return "the browser says it came from another site";
-    if (ez_req_header(req, "Origin", &v) && !origin_matches(req, v))
+    if (ez_req_header(req, "Origin", &v) && !ez_req_same_origin(req, v))
         return "its Origin is another site";
     if (!had_cookie)
         return "no CSRF cookie";

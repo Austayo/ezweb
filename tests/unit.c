@@ -1130,6 +1130,10 @@ static void test_crypto(void)
     CHECK(hex_is(s1, sizeof s1, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
     ez_sha1(million, 1000000, s1);
     CHECK(hex_is(s1, sizeof s1, "34aa973cd4c4daa4f61eeb2bdbad27316534016f"));
+    /* RFC 6455's handshake example: key plus GUID, whose base64 is s3pPLMBiTxaQ9kYGzzhZRbK+xOo=. */
+    static const char ws_key[] = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    ez_sha1(ws_key, strlen(ws_key), s1);
+    CHECK(hex_is(s1, sizeof s1, "b37a4f2cc0624f1690f64606cf385945b2bec4ea"));
 
     /* SHA-256, the same examples, then in uneven pieces. */
     uint8_t s2[EZ_SHA256_LEN];
