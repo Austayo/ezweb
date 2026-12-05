@@ -1,0 +1,7 @@
+?GET /p?q=1 HTTP/1.1
+Host: x
+X-Pad: 	 spaced 	
+X-Empty:
+Cookie: a=1; b=2
+X-Utf8: café
+

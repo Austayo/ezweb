@@ -9,13 +9,18 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(EZ_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(EZ_FUZZ "Build the libFuzzer targets only (needs clang)" OFF)
 option(EZ_WERROR "Treat warnings as errors" ON)
+option(EZ_SIMD "Use SSE2/AVX2 or NEON to scan requests and escape HTML (OFF: plain C everywhere)" ON)
 
 include(CheckPIESupported)
 check_pie_supported()
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LLHTTP REQUIRED IMPORTED_TARGET libllhttp)
+# ezweb has no third-party dependencies. llhttp (Node.js's HTTP parser) is used only by the
+# differential fuzzer and the parser benchmark, which compare ezweb's parser with it.
+find_package(PkgConfig)
+if(PkgConfig_FOUND)
+  pkg_check_modules(LLHTTP IMPORTED_TARGET libllhttp)
+endif()
 
 # Warnings and hardening shared by every target.
 add_library(ez_flags INTERFACE)
@@ -53,6 +58,7 @@ add_library(ez STATIC
   src/arena.c
   src/buf.c
   src/util.c
+  src/scan.c
   src/http_parser.c
   src/request.c
   src/response.c
@@ -63,13 +69,24 @@ add_library(ez STATIC
   src/worker.c
   src/master.c)
 target_include_directories(ez PUBLIC include PRIVATE src)
-target_link_libraries(ez PUBLIC PkgConfig::LLHTTP PRIVATE ez_flags)
+target_link_libraries(ez PRIVATE ez_flags)
+if(NOT EZ_SIMD)
+  target_compile_definitions(ez PRIVATE EZ_NO_SIMD)
+endif()
 
 if(EZ_FUZZ)
   add_executable(fuzz_http fuzz/fuzz_http.c)
   target_include_directories(fuzz_http PRIVATE src)
   target_link_libraries(fuzz_http PRIVATE ez ez_flags)
   target_link_options(fuzz_http PRIVATE -fsanitize=fuzzer)
+  if(LLHTTP_FOUND)
+    add_executable(fuzz_diff fuzz/fuzz_diff.c fuzz/ref_llhttp.c)
+    target_include_directories(fuzz_diff PRIVATE src)
+    target_link_libraries(fuzz_diff PRIVATE ez ez_flags PkgConfig::LLHTTP)
+    target_link_options(fuzz_diff PRIVATE -fsanitize=fuzzer)
+  else()
+    message(STATUS "libllhttp not found: skipping fuzz_diff (apt install libllhttp-dev)")
+  endif()
   return()
 endif()
 
@@ -109,6 +126,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
     add_test(NAME pages COMMAND ez_pages_test ${EZ_CSPC})
   else()
     add_test(NAME pages COMMAND ez_pages_test $<TARGET_FILE:ez_cspc>)
+  endif()
+
+  # Compares the parser with llhttp; built only where libllhttp-dev is installed. Not a test.
+  if(LLHTTP_FOUND)
+    add_executable(ez_bench bench/parser_bench.c fuzz/ref_llhttp.c)
+    target_include_directories(ez_bench PRIVATE src)
+    target_link_libraries(ez_bench PRIVATE ez ez_flags PkgConfig::LLHTTP)
   endif()
 
   add_executable(ez_itest tests/itest.c)

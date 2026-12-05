@@ -164,6 +164,7 @@ table { border-collapse: collapse; width: 100%; font-size: 15px; display: block;
 th, td { text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 th { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); border-bottom-width: 2px; white-space: nowrap; }
 td code { white-space: normal; }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* Status banners and labels */
 .status { border-radius: var(--radius); padding: 10px 14px; font-size: 14.5px; border: 1px solid; margin-bottom: 18px; }

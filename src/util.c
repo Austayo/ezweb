@@ -63,24 +63,30 @@ ssize_t ez_percent_decode(const char *src, size_t len, char *dst, bool plus_is_s
     return (ssize_t)o;
 }
 
+/* Copies the runs that need no escaping whole, found with ez_scan_html (SIMD where available). */
 int ez_html_escape(ez_buf *out, const char *s, size_t len)
 {
-    size_t start = 0;
-    for (size_t i = 0; i < len; i++) {
+    size_t i = 0;
+    while (i < len) {
+        size_t run = ez_scan_html((const unsigned char *)s + i, len - i);
+        if (ez_buf_append(out, s + i, run) != 0)
+            return -1;
+        i += run;
+        if (i == len)
+            break;
         const char *rep;
         switch (s[i]) {
         case '&': rep = "&amp;"; break;
         case '<': rep = "&lt;"; break;
         case '>': rep = "&gt;"; break;
         case '"': rep = "&quot;"; break;
-        case '\'': rep = "&#39;"; break;
-        default: continue;
+        default: rep = "&#39;"; break;
         }
-        if (ez_buf_append(out, s + start, i - start) != 0 || ez_buf_puts(out, rep) != 0)
+        if (ez_buf_puts(out, rep) != 0)
             return -1;
-        start = i + 1;
+        i++;
     }
-    return ez_buf_append(out, s + start, len - start);
+    return 0;
 }
 
 bool ez_is_token(const char *s, size_t len)

@@ -21,4 +21,4 @@
 <p>If you aren't sure whether something you plan counts as selling, ask by opening an issue on the GitHub repository before relying on it.</p>
 
 <h2 id="others">Other people's code</h2>
-<p>ezweb uses one library, <strong>llhttp</strong> (MIT licence), the HTTP parser from Node.js. It isn't included in this repository: the build finds the copy installed on your system. Its own licence applies to it.</p>
+<p>ezweb includes no code from other projects and needs no libraries beyond the C library. Its differential fuzzer and benchmark, which are test tools rather than part of the framework, compare its HTTP parser with <strong>llhttp</strong> (MIT licence), the parser from Node.js. They use the copy installed on your system, and llhttp's own licence applies to it.</p>

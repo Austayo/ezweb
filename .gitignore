@@ -4,6 +4,7 @@ build/
 # Test and fuzz leftovers
 *.log
 fuzz/corpus-run/
+fuzz/corpus-diff/
 crash-*
 leak-*
 timeout-*

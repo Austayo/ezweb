@@ -61,7 +61,7 @@ journalctl -u myapp -f          <span class="c"># the log: ezweb writes to stand
 <p>That gap is usually a fraction of a second, but it isn't zero. Handing the listening socket from the old master to the new one, so that upgrades drop nothing either, isn't built yet.</p>
 
 <h2 id="arm">Building for Arm</h2>
-<p>Many small servers and boards are 64-bit Arm (aarch64). ezweb is plain C with one library dependency, so there are two ways to build for them. <strong>Neither has been tried yet;</strong> the first run on a Cortex-A72 board is planned.</p>
+<p>Many small servers and boards are 64-bit Arm (aarch64). ezweb is plain C with no library dependencies, so there are two ways to build for them. On aarch64 the parser and HTML escaping use NEON, which every 64-bit Arm processor has. <strong>Neither has been tried yet;</strong> the first run on a Cortex-A72 board is planned.</p>
 <h3 id="native">On the Arm machine itself</h3>
 <p>On a 64-bit Debian (or Raspberry Pi OS) system, install the same packages as on <a href="/start#needs">Getting started</a> and build exactly as on x86-64. This is the simplest route for testing.</p>
 <h3 id="cross">Cross-compiling</h3>
@@ -70,16 +70,14 @@ journalctl -u myapp -f          <span class="c"># the log: ezweb writes to stand
 cmake -S ezweb -B build/host -G Ninja
 cmake --build build/host --target ez_cspc
 
-<span class="c"># 2. the app, for aarch64, with Debian's cross compiler and arm64 libraries</span>
-sudo dpkg --add-architecture arm64 &amp;&amp; sudo apt update
-sudo apt install gcc-aarch64-linux-gnu libllhttp-dev:arm64
-PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig \
+<span class="c"># 2. the app, for aarch64, with Debian's cross compiler</span>
+sudo apt install gcc-aarch64-linux-gnu
 cmake -S myapp -B build/arm64 -G Ninja \
       -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
       -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
       -DEZ_CSPC=$PWD/build/host/ez_cspc
 cmake --build build/arm64</code></pre>
-<p>A Yocto recipe, for building ezweb into an embedded Linux image, is also planned. It needs the llhttp parser vendored into the source tree, which is still an open decision (see <a href="/roadmap#open">Roadmap</a>).</p>
+<p>A Yocto recipe, for building ezweb into an embedded Linux image, is also planned. With no dependencies to package, it only has to build the source tree.</p>
 
 <h2 id="checklist">Before going live</h2>
 <ul>

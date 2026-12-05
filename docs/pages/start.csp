@@ -5,10 +5,10 @@
   <li><strong>Linux.</strong> ezweb uses epoll, <code>sendfile</code>, <code>signalfd</code> and <code>openat2</code>, so it doesn't build on Windows or macOS. On Windows, use WSL2. Kernel 5.6 or newer gives the strictest static-file checks; older kernels fall back to a slightly weaker method (see <a href="/static">Static files</a>).</li>
   <li><strong>A C compiler:</strong> tested with GCC 14 and Clang 19.</li>
   <li><strong>CMake 3.25 or newer, and Ninja.</strong></li>
-  <li><strong>llhttp,</strong> the HTTP parser from Node.js, found through pkg-config.</li>
 </ul>
 <p>On Debian 13 (including under WSL2) that is:</p>
-<pre><code>sudo apt install build-essential cmake ninja-build pkg-config clang libllhttp-dev</code></pre>
+<pre><code>sudo apt install build-essential cmake ninja-build clang</code></pre>
+<p>ezweb needs no other libraries. Only the parser comparison fuzzer and the benchmark (see <a href="/testing#fuzz">Testing</a>) use one, llhttp; add <code>pkg-config libllhttp-dev</code> to that line if you want them.</p>
 <p>On Windows, install Debian first from an administrator PowerShell with <code>wsl --install -d Debian</code>, then run everything on this page inside it. Keep the source on the Linux side or under <code>/mnt/</code>; both work, though builds are faster on the Linux side.</p>
 
 <h2 id="build">Build and test ezweb</h2>

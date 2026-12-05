@@ -4,7 +4,6 @@
 
 #include "ez/ez.h"
 
-#include <llhttp.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -94,7 +93,25 @@ typedef struct ez_config {
     bool access_log;
 } ez_config;
 
-/* ---- HTTP request parsing (wraps llhttp) ---- */
+/* ---- Byte scanning (scan.c): AVX2 or SSE2 on x86-64, NEON on aarch64, plain C elsewhere ---- */
+/* How many bytes at the start of p may appear in a request target (visible ASCII, 0x21-0x7E). */
+size_t ez_scan_target(const unsigned char *p, size_t n);
+/* How many bytes at the start of p may appear in a header value: tab, space, visible ASCII and
+ * bytes from 0x80 up. It stops at CR, LF, NUL, DEL and every other control character. */
+size_t ez_scan_value(const unsigned char *p, size_t n);
+/* How many bytes at the start of p HTML escaping leaves alone: all but & < > " and '. */
+size_t ez_scan_html(const unsigned char *p, size_t n);
+/* The same in plain C, always built, so tests can check the vector versions against them. */
+size_t ez_scan_target_scalar(const unsigned char *p, size_t n);
+size_t ez_scan_value_scalar(const unsigned char *p, size_t n);
+size_t ez_scan_html_scalar(const unsigned char *p, size_t n);
+/* Which version ez_scan_* use: "avx2", "sse2", "neon" or "none" (plain C). */
+const char *ez_scan_simd(void);
+/* Switches to a version by name, for tests and benchmarks. Returns false, changing nothing, if
+ * this build or processor doesn't have it. */
+bool ez_scan_use(const char *name);
+
+/* ---- HTTP/1.1 request parsing (http_parser.c) ---- */
 typedef struct ez_header {
     ez_str name, value;
 } ez_header;
@@ -108,20 +125,33 @@ typedef enum ez_parse_status {
 } ez_parse_status;
 
 typedef struct ez_http_parser {
-    llhttp_t p;
     ez_limits limits;
     ez_buf head; /* request target, header names and values, in arrival order */
     ez_buf body;
+    /* From url_off up to name_off is the state of one request, cleared by ez_http_parser_next(). */
     size_t url_off, url_len;
+    size_t nheaders;
+    int state;                /* where in the request the next byte belongs */
+    char tok[20];             /* the method, version or trailer name being read */
+    size_t ntok;
+    int method;               /* index into the method table, -1 until known */
+    unsigned http_minor;      /* 0 or 1: only HTTP/1.0 and HTTP/1.1 are accepted */
+    uint64_t content_length;
+    uint64_t remaining;       /* body bytes still to come: of the Content-Length, or of this chunk */
+    uint64_t discarded;       /* chunk extension and trailer bytes: thrown away, but counted */
+    unsigned chunk_digits;
+    bool has_content_length, chunked, has_host;
+    bool expect_seen;         /* "Expect: 100-continue" was sent */
+    bool conn_close, conn_keep_alive, conn_upgrade, has_upgrade;
+    bool in_message;          /* bytes of a request have arrived */
+    bool headers_done;        /* all headers of the current request have arrived */
+    bool expect_continue;     /* the client is waiting for "100 Continue" before sending the body */
+    bool done;                /* a complete request is waiting */
+    ez_parse_status fail;     /* sticky once the request is refused; NEED_MORE means not refused */
+    const char *why;          /* why it was refused, for tests and logs; NULL if it wasn't */
+    /* Where each header's name and value are in head. Only the first nheaders are set. */
     size_t name_off[EZ_MAX_HEADERS], name_len[EZ_MAX_HEADERS];
     size_t value_off[EZ_MAX_HEADERS], value_len[EZ_MAX_HEADERS];
-    size_t nheaders;
-    int last;              /* which span callback ran last */
-    bool in_message;       /* bytes of a request have arrived */
-    bool headers_done;     /* all headers of the current request have arrived */
-    bool expect_continue;  /* the client is waiting for "100 Continue" before sending the body */
-    bool done;             /* a complete request is waiting */
-    ez_parse_status fail;  /* set when a limit is hit; NEED_MORE means none */
 } ez_http_parser;
 
 void ez_http_parser_init(ez_http_parser *hp, const ez_limits *limits);

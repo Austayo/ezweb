@@ -483,7 +483,7 @@ static void test_pages(void)
     CHECK(hdr_is(&r, "Allow", "GET, HEAD"));
     resp_free(&r);
 
-    /* A method llhttp knows but no route uses gets 405; one it has never heard of is a parse error. */
+    /* A registered method no route uses gets 405; one nobody has registered is a parse error. */
     CHECK(fetch("PROPFIND /health HTTP/1.1\r\nHost: t\r\n\r\n", &r) && r.status == 405);
     CHECK(hdr_is(&r, "Allow", "GET, HEAD"));
     resp_free(&r);

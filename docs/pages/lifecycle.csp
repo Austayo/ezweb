@@ -32,7 +32,7 @@
 <h2 id="request">The life of a request</h2>
 <ol class="flow">
   <li><b>Read</b><span>Bytes arrive on the connection. Timeouts guard each stage: headers, body, idle keep-alive, and writing the response.</span></li>
-  <li><b>Parse</b><span>llhttp parses the request. Anything malformed, too large or ambiguous is answered with 400, 413 or 431 and the connection is closed. Middleware doesn't see these.</span></li>
+  <li><b>Parse</b><span>ezweb's parser reads the request, following RFC 9112 strictly. Anything malformed, too large or ambiguous is answered with 400, 413 or 431 and the connection is closed. Middleware doesn't see these.</span></li>
   <li><b>Route</b><span>The path is matched against the routes in registration order. See <a href="/routing">Routing</a>.</span></li>
   <li><b>Middleware</b><span>Each middleware runs in the order it was added, and calls the next. See <a href="/middleware">Middleware</a>.</span></li>
   <li><b>Handler</b><span>The route's handler, or a page, builds the response. No route gives 404; a route for another method gives 405.</span></li>

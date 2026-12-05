@@ -73,8 +73,11 @@ complete example app.
 - **Logging**: one access-log line per request, with control characters stripped so log lines
   can't be forged.
 
-HTTP parsing is done by [llhttp](https://github.com/nodejs/llhttp), the parser used by Node.js
-(MIT licence).
+ezweb has no third-party dependencies. Its HTTP parser is its own: it reads RFC 9112 strictly
+and refuses anything another server or proxy might read differently, which is how request
+smuggling works. It checks the longest parts of each request 16 or 32 bytes at a time, with
+SSE2 or AVX2 on x86-64 and NEON on 64-bit Arm, and is fuzzed side by side against
+[llhttp](https://github.com/nodejs/llhttp), the parser used by Node.js.
 
 ## Building
 
@@ -82,7 +85,7 @@ The framework targets Linux. On Windows, build it in WSL. These instructions wer
 Debian 13 under WSL2, with GCC 14 and Clang 19.
 
 ```sh
-sudo apt install build-essential cmake ninja-build pkg-config clang libllhttp-dev
+sudo apt install build-essential cmake ninja-build clang
 git clone https://github.com/Austayo/ezweb.git
 cd ezweb
 cmake --preset debug && cmake --build --preset debug && ctest --preset debug
@@ -93,9 +96,13 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug
 | `debug`   | GCC with AddressSanitizer and UndefinedBehaviorSanitizer. Use while developing. |
 | `release` | Optimised build with `_FORTIFY_SOURCE=3`, full RELRO, PIE and stack protection. |
 | `clang`   | Clang with the sanitizers, to catch what GCC misses.                            |
-| `fuzz`    | The libFuzzer harness (Clang only).                                             |
+| `fuzz`    | The libFuzzer harnesses (Clang only).                                           |
 
 Warnings are errors in every preset. Configure with `-DEZ_WERROR=OFF` to turn that off.
+`-DEZ_SIMD=OFF` builds the byte scanning in plain C only, without SSE2, AVX2 or NEON.
+
+The parser comparison fuzzer and the benchmark also need llhttp, which ezweb itself doesn't
+use: `sudo apt install pkg-config libllhttp-dev`. Without it, they are skipped.
 
 ## Running the example
 
@@ -201,7 +208,11 @@ The whole public API is in [include/ez/ez.h](include/ez/ez.h). How memory works:
 `ctest` runs three suites:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
-  - the parser, with every request fed in every possible split;
+  - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
+    bare CR or LF, folded headers, conflicting or malformed `Content-Length` and
+    `Transfer-Encoding`, chunk-size and chunk-extension tricks;
+  - the SSE2, AVX2 and NEON scanning, checked against plain C for every byte value at every
+    position (each version this processor has);
   - pipelining, bodies and limits;
   - request-smuggling and header-injection attempts;
   - the router, query strings, static path checks, and response building.
@@ -232,7 +243,7 @@ Fuzzing ([fuzz/fuzz_http.c](fuzz/fuzz_http.c)):
 
 ```sh
 cmake --preset fuzz && cmake --build --preset fuzz
-mkdir -p /tmp/ezfuzz && build/fuzz/fuzz_http -max_total_time=600 /tmp/ezfuzz fuzz/corpus
+build/fuzz/fuzz_http -max_total_time=600 fuzz/corpus-run fuzz/corpus
 ```
 
 The harness feeds arbitrary bytes, split into arbitrary reads, through the parser, path
@@ -242,13 +253,28 @@ such as:
 - a static path never contains `..` or a dotfile;
 - a response never contains a bare CR or LF.
 
+Differential fuzzing ([fuzz/fuzz_diff.c](fuzz/fuzz_diff.c)) runs ezweb's parser and llhttp
+on the same bytes. Every request ezweb accepts, llhttp must also accept, ending at the same byte,
+with the same method, target, headers and body. ezweb may refuse more than llhttp does, never
+less:
+
+```sh
+build/fuzz/fuzz_diff -max_total_time=600 fuzz/corpus-diff fuzz/corpus
+```
+
+The benchmark ([bench/parser_bench.c](bench/parser_bench.c)) times the parser with each scan
+version against llhttp, and HTML escaping: `build/release/ez_bench`. On a Ryzen 7 5800X ezweb
+parsed the test requests 1.2 to 4.9 times as fast as llhttp; the figures are on the docs site's
+Testing page ([docs/pages/testing.csp](docs/pages/testing.csp)).
+
 ## Layout
 
 ```
 include/ez/ez.h        public API
 src/master.c           command line, listening socket, worker supervision, restarts
 src/worker.c           event loop: connections, timeouts, writing responses, draining
-src/http_parser.c      llhttp wrapper with size limits
+src/http_parser.c      strict HTTP/1.1 request parser with size limits
+src/scan.c             byte scanning with SSE2, AVX2 or NEON, and plain C
 src/request.c          request accessors, query strings, path splitting
 src/response.c         response building and serialisation
 src/router.c           route patterns and matching
@@ -262,7 +288,7 @@ cmake/EzPages.cmake    ez_add_pages() for CMake
 examples/hello/        a small example app without pages
 examples/demo/         the demo app (its own CMake project)
 docs/                  the documentation site (its own CMake project)
-tests/, fuzz/          tests and fuzzing
+tests/, fuzz/, bench/  tests, fuzzing and the parser benchmark
 ```
 
 ## Roadmap
@@ -274,7 +300,9 @@ tests/, fuzz/          tests and fuzzing
 3. **Data**: an async database driver interface. SQLite is built in; external SQL servers plug
    in as drivers. Also typed query code generation and migrations.
 4. **Security**: sessions, Argon2id passwords, CSRF protection, rate limiting, TLS with the
-   private key held in a separate process, and seccomp/Landlock sandboxing of workers.
+   private key held in a separate process, and seccomp/Landlock sandboxing of workers. TLS will
+   come from a mature library, not new code, using the processor's AES instructions where it
+   has them and ChaCha20-Poly1305 where it doesn't (the Raspberry Pi 4 has none).
 5. **Extensibility**: WebSockets, WebAssembly plugins (WAMR), and a reverse proxy so an
    existing web app can run behind ezweb and move across one page at a time.
 6. **Postgres driver**, and a benchmark against an equivalent ASP.NET Core app on a Cortex-A72.
@@ -291,5 +319,5 @@ support related to it). Because of that condition, ezweb is source-available rat
 source. The [LICENSE](LICENSE) file has the full terms; the documentation's Licence page explains
 them in plain language.
 
-ezweb uses [llhttp](https://github.com/nodejs/llhttp) (MIT), which is not included here: the build
-uses the copy installed on your system.
+ezweb includes no code from other projects. Its differential fuzzer and benchmark compare it
+with [llhttp](https://github.com/nodejs/llhttp) (MIT), using the copy installed on your system.

@@ -7,17 +7,17 @@
     <tr><td><code>debug</code></td><td>GCC with AddressSanitizer and UndefinedBehaviorSanitizer. Use it while developing.</td></tr>
     <tr><td><code>release</code></td><td>Optimised and hardened, as it would be deployed.</td></tr>
     <tr><td><code>clang</code></td><td>Clang with the sanitizers, optimised, to catch what GCC misses.</td></tr>
-    <tr><td><code>fuzz</code></td><td>The libFuzzer harness (Clang only).</td></tr>
+    <tr><td><code>fuzz</code></td><td>The libFuzzer harnesses (Clang only).</td></tr>
   </tbody>
 </table>
 <pre><code>cmake --preset debug &amp;&amp; cmake --build --preset debug &amp;&amp; ctest --preset debug</code></pre>
-<p>Warnings are errors in every preset; configure with <code>-DEZ_WERROR=OFF</code> to relax that while experimenting. With the sanitizers on, a memory error or undefined behaviour (an overflow, a bad shift, a misaligned access) stops the program on the spot with a report, instead of corrupting something quietly.</p>
+<p>Warnings are errors in every preset; configure with <code>-DEZ_WERROR=OFF</code> to relax that while experimenting. <code>-DEZ_SIMD=OFF</code> builds the byte scanning in plain C only, without SSE2, AVX2 or NEON. With the sanitizers on, a memory error or undefined behaviour (an overflow, a bad shift, a misaligned access) stops the program on the spot with a report, instead of corrupting something quietly.</p>
 
 <h2 id="suites">ezweb's own tests</h2>
 <table>
   <thead><tr><th>Suite</th><th>What it covers</th></tr></thead>
   <tbody>
-    <tr><td><strong>unit</strong> <code>tests/unit.c</code></td><td>The parser, with every test request fed in every possible split; pipelining, bodies and limits; request-smuggling and header-injection attempts; the router, query strings, static path checks, and building responses.</td></tr>
+    <tr><td><strong>unit</strong> <code>tests/unit.c</code></td><td>The parser, with every test request fed in every possible split, reading RFC 9112 strictly: bare CR or LF, folded headers, conflicting or malformed <code>Content-Length</code> and <code>Transfer-Encoding</code>, and chunk-size and chunk-extension tricks are all refused. Pipelining, bodies and limits; request-smuggling and header-injection attempts; the SSE2, AVX2 and NEON scanning, checked against plain C for every byte value at every position; the router, query strings, static path checks, and building responses.</td></tr>
     <tr><td><strong>pages</strong> <code>tests/pages_test.c</code></td><td>Real <code>.csp</code> pages compiled by <code>ez_cspc</code> and driven through the parser, router and pipeline: exact output including whitespace, escaping, layouts (nested too), sections, partials, status pages, middleware order and headers on errors, forms, redirects, cookies and items. It also feeds <code>ez_cspc</code> broken pages and checks each error message and position, and that <code>#line</code> directives point at the <code>.csp</code> file.</td></tr>
     <tr><td><strong>integration</strong> <code>tests/itest.c</code></td><td>Starts the example app as a real server on a random port and talks to it over TCP: pages, escaping, keep-alive, pipelining, HEAD and HTTP/1.0; static files with ETags, redirects, a 3 MB file and twelve attempts to escape the directory; POST bodies and <code>100-continue</code>; the 400, 413 and 431 paths; slow and idle clients; killing a worker mid-request; two rolling restarts under constant load from four clients, which must not drop a single request; and a graceful stop with a request in flight.</td></tr>
   </tbody>
@@ -26,9 +26,38 @@
 
 <h2 id="fuzz">Fuzzing</h2>
 <pre><code>cmake --preset fuzz &amp;&amp; cmake --build --preset fuzz
-mkdir -p /tmp/ezfuzz
-build/fuzz/fuzz_http -max_total_time=600 /tmp/ezfuzz fuzz/corpus</code></pre>
-<p>The fuzzer feeds arbitrary bytes, split into arbitrary reads, through the parser, path splitting, routing, query, form and cookie reading, static path checks and response headers. Along the way it checks invariants, for example that an accepted static path never contains <code>..</code> or a dotfile, and that a response never contains a bare CR or LF. libFuzzer keeps inputs that reach new code in <code>/tmp/ezfuzz</code>, so later runs pick up where earlier ones stopped. The current code has run millions of inputs without a crash.</p>
+build/fuzz/fuzz_http -max_total_time=600 fuzz/corpus-run fuzz/corpus</code></pre>
+<p>The fuzzer feeds arbitrary bytes, split into arbitrary reads, through the parser, path splitting, routing, query, form and cookie reading, static path checks and response headers. Along the way it checks invariants, for example that an accepted static path never contains <code>..</code> or a dotfile, and that a response never contains a bare CR or LF. libFuzzer keeps inputs that reach new code in <code>fuzz/corpus-run</code>, so later runs pick up where earlier ones stopped. The current code has run millions of inputs without a crash.</p>
+<h3 id="diff">Comparing parsers</h3>
+<pre><code>build/fuzz/fuzz_diff -max_total_time=600 fuzz/corpus-diff fuzz/corpus</code></pre>
+<p>Request smuggling needs two programs, such as a proxy and a server, to read the same bytes as different requests. This fuzzer gives the same bytes, in the same pieces, to ezweb's parser and to llhttp, the parser from Node.js. Every request ezweb accepts, llhttp must also accept, ending at the same byte, with the same method, target, headers and body. ezweb may refuse more than llhttp does, or close a connection llhttp would keep open, but never the reverse. It is only built when llhttp is installed (<code>libllhttp-dev</code>).</p>
+<h3 id="bench">Benchmark</h3>
+<pre><code>cmake --preset release &amp;&amp; cmake --build --preset release
+build/release/ez_bench</code></pre>
+<p>Times the parser, with each scan version the processor has, against llhttp on a few realistic requests, and HTML escaping with each scan version. Run it on an otherwise quiet machine.</p>
+<p>Measured on 5 December 2026 on an AMD Ryzen 7 5800X, in Debian 13 under WSL2 on Windows 10, built by GCC 14.2 with the <code>release</code> preset. Nanoseconds per request, so shorter is faster:</p>
+<table>
+  <thead><tr><th>Request</th><th class="num">Bytes</th><th class="num">llhttp</th><th class="num">Plain C</th><th class="num">SSE2</th><th class="num">AVX2</th></tr></thead>
+  <tbody>
+    <tr><td>curl GET</td><td class="num">78</td><td class="num">188</td><td class="num">150</td><td class="num">150</td><td class="num">156</td></tr>
+    <tr><td>browser GET</td><td class="num">770</td><td class="num">821</td><td class="num">717</td><td class="num">615</td><td class="num">615</td></tr>
+    <tr><td>form POST</td><td class="num">324</td><td class="num">308</td><td class="num">249</td><td class="num">230</td><td class="num">230</td></tr>
+    <tr><td>chunked POST</td><td class="num">161</td><td class="num">240</td><td class="num">182</td><td class="num">179</td><td class="num">180</td></tr>
+    <tr><td>4 KB of cookies</td><td class="num">4,220</td><td class="num">1,035</td><td class="num">1,407</td><td class="num">281</td><td class="num">211</td></tr>
+  </tbody>
+</table>
+<p>ezweb picks AVX2 at startup on this processor, which makes it 1.2 to 4.9 times as fast as llhttp. On long header values AVX2 is 1.3 times as fast as SSE2; on the shortest request it is a few nanoseconds slower, because the fields are too short for 32-byte blocks to skip much.</p>
+<p>HTML escaping, in nanoseconds per string:</p>
+<table>
+  <thead><tr><th>String</th><th class="num">Bytes</th><th class="num">Plain C</th><th class="num">SSE2</th><th class="num">AVX2</th></tr></thead>
+  <tbody>
+    <tr><td>4 KB, few to escape</td><td class="num">4,096</td><td class="num">2,012</td><td class="num">273</td><td class="num">174</td></tr>
+    <tr><td>product name</td><td class="num">24</td><td class="num">19</td><td class="num">14</td><td class="num">15</td></tr>
+    <tr><td>text with markup</td><td class="num">40</td><td class="num">173</td><td class="num">177</td><td class="num">188</td></tr>
+  </tbody>
+</table>
+<p>AVX2 escapes the 4 KB string 11.6 times as fast as plain C. A short string with something to escape every few bytes leaves SIMD nothing to skip, so there plain C is as fast or faster.</p>
+<p>Each figure is the best of five runs of at least 0.2 seconds, and these are the median of three runs of <code>ez_bench</code>, pinned to one core with <code>taskset -c 3</code>. Only the parser is timed: no network and no routing. llhttp is Debian's package (9.2.1), and its time includes the wrapper that collects its callbacks into the same request structure ezweb fills, as any server using llhttp has to. WSL2 runs code like this at close to native speed. The Raspberry Pi 4 runs the NEON version, which hasn't been measured yet.</p>
 
 <h2 id="your-app">Testing your own app</h2>
 <h3 id="black-box">Run it and make requests</h3>

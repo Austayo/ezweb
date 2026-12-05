@@ -307,6 +307,452 @@ static void test_parse_limits_and_attacks(void)
     ez_http_parser_free(&hp);
 }
 
+/* The status a request gets when fed in pieces of `step` bytes. Every refusal must say why. */
+static int parse_status(const char *s, size_t len, size_t step)
+{
+    ez_limits l = test_limits();
+    ez_http_parser hp;
+    ez_http_parser_init(&hp, &l);
+    int st = (int)feed_in_steps(&hp, s, len, step, NULL);
+    if (st != EZ_PARSE_NEED_MORE && st != EZ_PARSE_DONE && hp.why == NULL)
+        st = -1;
+    ez_http_parser_free(&hp);
+    return st;
+}
+
+/* Fed whole or one byte at a time, a request must get the same status (-2 if it doesn't). */
+static int status_of_n(const char *s, size_t len)
+{
+    int whole = parse_status(s, len, len), bytes = parse_status(s, len, 1);
+    return whole == bytes ? whole : -2;
+}
+
+static int status_of(const char *s)
+{
+    return status_of_n(s, strlen(s));
+}
+
+#define OK(s)  CHECK(status_of(s) == EZ_PARSE_DONE)
+#define BAD(s) CHECK(status_of(s) == EZ_PARSE_BAD_REQUEST)
+#define POST_HEAD "POST / HTTP/1.1\r\nHost: x\r\n"
+#define CHUNKED POST_HEAD "Transfer-Encoding: chunked\r\n\r\n"
+
+/* RFC 9112, read strictly: anything a proxy might read differently is refused. */
+static void test_parse_strict(void)
+{
+    /* Lines end in CR LF, never CR or LF alone. */
+    OK("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("GET / HTTP/1.1\nHost: x\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\r\n\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\rX-A: 1\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\r\r\n\r\n");
+    /* Empty lines before a request are skipped (RFC 9112 section 2.2), as CR LF only. */
+    OK("\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("\nGET / HTTP/1.1\r\nHost: x\r\n\r\n");
+
+    /* The request line: one space between parts, registered methods, HTTP/1.0 or 1.1 only. */
+    BAD("get / HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("BREW / HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("GETGETGETGETGETGETGET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD(" GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("GET  / HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("GET\t/ HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("GET / HTTP/1.1 \r\nHost: x\r\n\r\n");
+    BAD("GET /a b HTTP/1.1\r\nHost: x\r\n\r\n");
+    BAD("GET / HTTP/1.2\r\nHost: x\r\n\r\n");
+    BAD("GET / HTTP/2.0\r\nHost: x\r\n\r\n");
+    BAD("GET / HTTP/1.10\r\nHost: x\r\n\r\n");
+    BAD("GET / http/1.1\r\nHost: x\r\n\r\n");
+    BAD("GET /\r\n\r\n"); /* HTTP/0.9 */
+    BAD("GET /caf\xc3\xa9 HTTP/1.1\r\nHost: x\r\n\r\n"); /* raw UTF-8 must be percent-encoded */
+    BAD("GET /\x7f HTTP/1.1\r\nHost: x\r\n\r\n");
+    OK("PROPFIND / HTTP/1.1\r\nHost: x\r\n\r\n");
+    OK("MKCALENDAR / HTTP/1.1\r\nHost: x\r\n\r\n");
+
+    /* Header lines. */
+    BAD("GET / HTTP/1.1\r\nHost : x\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost\t: x\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n  2\r\n\r\n"); /* folded */
+    BAD("GET / HTTP/1.1\r\n Host: x\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\n: x\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nX(y): z\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\r\nNoColon\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\r\nX-A: a\x01" "b\r\n\r\n");
+    BAD("GET / HTTP/1.1\r\nHost: x\r\nX-A: a\x7f\r\n\r\n");
+    static const char nul[] = "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\0b\r\n\r\n";
+    CHECK(status_of_n(nul, sizeof nul - 1) == EZ_PARSE_BAD_REQUEST);
+    OK("GET / HTTP/1.1\r\nHost: x\r\nX-A: caf\xc3\xa9\tok\r\n\r\n"); /* tabs and bytes over 0x7F are fine */
+    BAD("GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n");
+
+    /* Content-Length: plain digits, once. */
+    BAD(POST_HEAD "Content-Length: +5\r\n\r\nhello");
+    BAD(POST_HEAD "Content-Length: -1\r\n\r\n");
+    BAD(POST_HEAD "Content-Length: 0x5\r\n\r\nhello");
+    BAD(POST_HEAD "Content-Length: 5, 5\r\n\r\nhello");
+    BAD(POST_HEAD "Content-Length: 5 5\r\n\r\nhello");
+    BAD(POST_HEAD "Content-Length:\r\n\r\n");
+    BAD(POST_HEAD "Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello");
+    OK(POST_HEAD "Content-Length: \t5\r\n\r\nhello");
+    BAD(POST_HEAD "Content-Length: 5 \r\n\r\nhello"); /* no whitespace after framing headers */
+    BAD(POST_HEAD "Content-Length: 5\t\r\n\r\nhello");
+    BAD(POST_HEAD "Transfer-Encoding: chunked\t\r\n\r\n0\r\n\r\n");
+    OK(POST_HEAD "Transfer-Encoding:\tchunked\r\n\r\n0\r\n\r\n");
+    OK(POST_HEAD "content-LENGTH: 005\r\n\r\nhello");
+    CHECK(status_of(POST_HEAD "Content-Length: 99999999999999999999999\r\n\r\n") == EZ_PARSE_BODY_TOO_LARGE);
+
+    /* Transfer-Encoding: exactly "chunked", once, never with Content-Length or in HTTP/1.0. */
+    OK(POST_HEAD "Transfer-Encoding: Chunked\r\n\r\n0\r\n\r\n");
+    BAD(POST_HEAD "Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
+    BAD(POST_HEAD "Transfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n");
+    BAD(POST_HEAD "Transfer-Encoding: identity\r\n\r\n");
+    BAD(POST_HEAD "Transfer-Encoding: xchunked\r\n\r\n0\r\n\r\n");
+    BAD(POST_HEAD "Transfer-Encoding: chunked\x0b\r\n\r\n0\r\n\r\n");
+    BAD(POST_HEAD "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    BAD(POST_HEAD "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n");
+    BAD("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+
+    /* Chunked framing. */
+    OK(CHUNKED "5;name=value;q=\"a b\"\r\nhello\r\n0\r\n\r\n");
+    OK(CHUNKED "5;a;b=c\r\nhello\r\n0;last\r\n\r\n");
+    OK(CHUNKED "5;a=\"x\\\"y\\\\\"\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;=b\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;a=\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;a b\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5; a\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5 ;a\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;a =b\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;a=b<\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;a=\"x\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;a=\"x\"y\r\nhello\r\n0\r\n\r\n");
+    OK(CHUNKED "5\r\nhello\r\n0\r\nX-Trailer: 1\r\nY: 2\r\n\r\n");
+    OK(CHUNKED "0000000000000005\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "00000000000000005\r\nhello\r\n0\r\n\r\n"); /* 17 digits */
+    BAD(CHUNKED "\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5 \r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED " 5\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "0x5\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "-5\r\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5;ext\nhello\r\n0\r\n\r\n");
+    BAD(CHUNKED "5\r\nhelloX\r\n0\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello\n0\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello0\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello\r\n0\r\nX-T: 1\n\r\n");
+    BAD(CHUNKED "5\r\nhello\r\n0\r\nX-T: 1\r\n folded\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello\r\n0\r\nX-T : 1\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello\r\n0\r\ntransfer-encoding: chunked\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello\r\n0\r\nHost: elsewhere\r\n\r\n");
+    OK(CHUNKED "5\r\nhello\r\n0\r\nX-Content-Length-Was: 5\r\n\r\n");
+    BAD(CHUNKED "5\r\nhello\r\n0\r\n\n");
+
+    /* Incomplete requests wait for more. */
+    CHECK(status_of("GET / HTTP/1.1\r\nHost: x\r\n") == EZ_PARSE_NEED_MORE);
+    CHECK(status_of(CHUNKED "5\r\nhello\r\n0\r\n") == EZ_PARSE_NEED_MORE);
+}
+
+static void test_parse_semantics(void)
+{
+    ez_http_parser hp;
+    ez_req req;
+    ez_arena a;
+    ez_str v;
+
+    /* Chunk extensions are skipped and trailers dropped. */
+    CHECK(parse_one(CHUNKED "5;x=y\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req));
+    CHECK_STR(req.body, "hello");
+    CHECK(!ez_req_header(&req, "x-trailer", NULL));
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+
+    /* Keep-alive: HTTP/1.1 unless "close"; HTTP/1.0 only with "keep-alive". */
+    CHECK(parse_one("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req) && req.keep_alive && req.http_minor == 0);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("GET / HTTP/1.1\r\nHost: x\r\nConnection: Keep-Alive, close\r\n\r\n", &hp, &req, &a) ==
+          EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req) && !req.keep_alive);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    /* When in doubt, close: "close" counts next to a tab, "keep-alive" doesn't. */
+    CHECK(parse_one("GET / HTTP/1.1\r\nHost: x\r\nConnection: x,\tclose\t\r\n\r\n", &hp, &req, &a) ==
+          EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req) && !req.keep_alive);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("GET / HTTP/1.0\r\nConnection: keep-alive\t,x\r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req) && !req.keep_alive);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("GET / HTTP/1.0\r\nConnection: x,  keep-alive \r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req) && req.keep_alive);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    BAD("CONNECT /x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi");
+    OK("CONNECT /x HTTP/1.1\r\nHost: x\r\n\r\n");
+
+    /* Upgrade needs both the Upgrade header and the "upgrade" connection option. */
+    CHECK(parse_one("GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", &hp,
+                    &req, &a) == EZ_PARSE_DONE);
+    CHECK(ez_http_parser_is_upgrade(&hp));
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(!ez_http_parser_is_upgrade(&hp));
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: \r\n\r\n", &hp, &req, &a) ==
+          EZ_PARSE_DONE);
+    CHECK(!ez_http_parser_is_upgrade(&hp));
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+
+    /* Method names. */
+    CHECK(parse_one("PROPFIND /f HTTP/1.1\r\nHost: x\r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req) && req.method == EZ_METHOD_OTHER);
+    CHECK_STR(req.method_name, "PROPFIND");
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("HEAD /f HTTP/1.1\r\nHost: x\r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(ez_http_parser_request(&hp, &req) && req.method == EZ_HEAD);
+    CHECK_STR(req.method_name, "HEAD");
+    CHECK(ez_req_header(&req, "host", &v) && ez_str_eq_cstr(v, "x"));
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+
+    /* "100 Continue" is only owed when a body is coming over HTTP/1.1. */
+    CHECK(parse_one(POST_HEAD "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n", &hp, &req, &a) ==
+          EZ_PARSE_NEED_MORE);
+    CHECK(hp.headers_done && hp.expect_continue);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("GET / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n", &hp, &req, &a) == EZ_PARSE_DONE);
+    CHECK(!hp.expect_continue);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+    CHECK(parse_one("POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n", &hp, &req, &a) ==
+          EZ_PARSE_NEED_MORE);
+    CHECK(!hp.expect_continue);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+
+    /* A request ends where its body ends; feeding more returns DONE, using nothing, until next(). */
+    const char *two = POST_HEAD "Content-Length: 2\r\n\r\nhi\x01junk";
+    ez_limits l = test_limits();
+    ez_http_parser_init(&hp, &l);
+    size_t used = 0;
+    CHECK(ez_http_parser_feed(&hp, two, strlen(two), &used) == EZ_PARSE_DONE);
+    CHECK(used == strlen(two) - 5);
+    size_t again = 99;
+    CHECK(ez_http_parser_feed(&hp, two + used, strlen(two) - used, &again) == EZ_PARSE_DONE && again == 0);
+    ez_http_parser_next(&hp);
+    CHECK(ez_http_parser_feed(&hp, two + used, strlen(two) - used, &again) == EZ_PARSE_BAD_REQUEST);
+    CHECK(hp.why != NULL);
+    ez_http_parser_free(&hp);
+
+    /* Exactly at the limits is fine. */
+    char big[4096];
+    size_t o = (size_t)snprintf(big, sizeof big, "GET / HTTP/1.1\r\n");
+    for (int i = 0; i < 16; i++)
+        o += (size_t)snprintf(big + o, sizeof big - o, "X-H%d: v\r\n", i);
+    snprintf(big + o, sizeof big - o, "\r\n");
+    OK(big);
+    o = (size_t)snprintf(big, sizeof big, POST_HEAD "Content-Length: 1024\r\n\r\n");
+    memset(big + o, 'b', 1024);
+    big[o + 1024] = '\0';
+    OK(big);
+    o = (size_t)snprintf(big, sizeof big, POST_HEAD "Content-Length: 1025\r\n\r\n");
+    CHECK(status_of(big) == EZ_PARSE_BODY_TOO_LARGE);
+}
+
+/* Exactly the token characters of RFC 9110 5.6.2 may appear in a header name. */
+static void test_parse_header_name_bytes(void)
+{
+    static const char tchars[] = "!#$%&'*+-.^_`|~0123456789"
+                                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    int bad = 0;
+    for (unsigned b = 0; b < 256; b++) {
+        if (b == ':')
+            continue; /* "X:Y: v" is a valid header named X */
+        char req[64];
+        int n = snprintf(req, sizeof req, "GET / HTTP/1.1\r\nHost: x\r\nX%cY: v\r\n\r\n", (char)b);
+        bool want = b != 0 && memchr(tchars, (int)b, sizeof tchars - 1) != NULL;
+        int st = parse_status(req, (size_t)n, (size_t)n);
+        bad += want ? st != EZ_PARSE_DONE : st != EZ_PARSE_BAD_REQUEST;
+    }
+    CHECK(bad == 0);
+}
+
+/* Nothing from one request leaks into the next on the same connection. */
+static void test_parse_next_resets(void)
+{
+    const char *r = "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-continue\r\n"
+                    "Connection: upgrade, close\r\nUpgrade: websocket\r\n\r\nhi"
+                    "POST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+                    "GET /c HTTP/1.1\r\nHost: x\r\n\r\n";
+    size_t len = strlen(r);
+    ez_http_parser hp;
+    ez_limits l = test_limits();
+    ez_http_parser_init(&hp, &l);
+    ez_arena a;
+    ez_arena_init(&a, 1 << 16);
+    static ez_req req;
+    const char *paths[] = { "/a", "/b", "/c" }, *bodies[] = { "hi", "abc", "" };
+    size_t off = 0;
+    for (int i = 0; i < 3; i++) {
+        size_t used = 0;
+        CHECK(ez_http_parser_feed(&hp, r + off, len - off, &used) == EZ_PARSE_DONE);
+        off += used;
+        memset(&req, 0, sizeof req);
+        req.arena = &a;
+        CHECK(ez_http_parser_request(&hp, &req));
+        CHECK_STR(req.path, paths[i]);
+        CHECK_STR(req.body, bodies[i]);
+        CHECK(req.nheaders == (i == 0 ? 5u : i == 1 ? 2u : 1u));
+        CHECK(req.keep_alive == (i != 0));
+        CHECK(ez_http_parser_is_upgrade(&hp) == (i == 0));
+        CHECK(!hp.expect_continue || i == 0);
+        ez_http_parser_next(&hp);
+    }
+    CHECK(off == len);
+    ez_arena_free(&a);
+    ez_http_parser_free(&hp);
+}
+
+/* A chunked request with extensions and trailers, then a pipelined one, split at every size. */
+static void test_parse_chunked_any_split(void)
+{
+    const char *r = "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    "4;a=1\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Sum: 1\r\n\r\n"
+                    "GET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+    size_t len = strlen(r);
+    size_t first = (size_t)(strstr(r, "GET /next") - r);
+    for (size_t step = 1; step <= len; step++) {
+        ez_http_parser hp;
+        ez_limits l = test_limits();
+        ez_http_parser_init(&hp, &l);
+        size_t used;
+        CHECK(feed_in_steps(&hp, r, len, step, &used) == EZ_PARSE_DONE);
+        CHECK(used == first);
+        ez_arena a;
+        ez_arena_init(&a, 1 << 16);
+        ez_req req;
+        memset(&req, 0, sizeof req);
+        req.arena = &a;
+        CHECK(ez_http_parser_request(&hp, &req));
+        CHECK_STR(req.body, "Wikipedia in\r\n\r\nchunks.");
+        CHECK(req.nheaders == 2);
+        ez_arena_free(&a);
+        ez_http_parser_free(&hp);
+    }
+}
+
+/* ---- SIMD scanning ---- */
+
+static const char *const scan_versions[] = { "none", "sse2", "avx2", "neon" };
+
+static uint32_t rng_state = 12345;
+static uint32_t rng(void)
+{
+    rng_state = rng_state * 1103515245u + 12345u;
+    return rng_state >> 8;
+}
+
+/* How many scan results differ from plain C for this buffer, over every length up to n. */
+static int scan_mismatches(const unsigned char *buf, size_t from, size_t n)
+{
+    int bad = 0;
+    for (size_t len = from; len <= n; len++) {
+        bad += ez_scan_target(buf, len) != ez_scan_target_scalar(buf, len);
+        bad += ez_scan_value(buf, len) != ez_scan_value_scalar(buf, len);
+        bad += ez_scan_html(buf, len) != ez_scan_html_scalar(buf, len);
+    }
+    return bad;
+}
+
+/* Every vector version agrees with plain C for every byte value at every position, at every
+ * length (so in whole blocks and in the plain C tail), and on random mixed input. */
+static void test_scan_matches_plain_c(void)
+{
+    const char *start = ez_scan_simd();
+    unsigned char buf[96];
+    for (size_t k = 0; k < sizeof scan_versions / sizeof scan_versions[0]; k++) {
+        if (!ez_scan_use(scan_versions[k]))
+            continue;
+        printf("     scan version %s\n", scan_versions[k]);
+        int bad = 0;
+        memset(buf, 'a', sizeof buf);
+        bad += scan_mismatches(buf, 0, 80);
+        for (unsigned b = 0; b < 256; b++) {
+            for (size_t pos = 0; pos < 72; pos++) {
+                memset(buf, 'a', sizeof buf);
+                buf[pos] = (unsigned char)b;
+                bad += scan_mismatches(buf, pos, 80);
+            }
+        }
+        static const unsigned char mix[] = "aZ09 \t~!\"&'<>/?=%\x7f\x80\xff\r\n\x01";
+        for (int round = 0; round < 3000; round++) {
+            size_t n = rng() % sizeof buf;
+            for (size_t i = 0; i < n; i++)
+                buf[i] = rng() % 8 ? mix[rng() % 4] : mix[rng() % (sizeof mix - 1)];
+            bad += scan_mismatches(buf, n, n);
+        }
+        CHECK(bad == 0);
+    }
+    CHECK(ez_scan_use(start));
+    CHECK(strcmp(ez_scan_simd(), start) == 0);
+}
+
+static void naive_escape(ez_buf *b, const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        switch (s[i]) {
+        case '&': ez_buf_puts(b, "&amp;"); break;
+        case '<': ez_buf_puts(b, "&lt;"); break;
+        case '>': ez_buf_puts(b, "&gt;"); break;
+        case '"': ez_buf_puts(b, "&quot;"); break;
+        case '\'': ez_buf_puts(b, "&#39;"); break;
+        default: ez_buf_append(b, s + i, 1); break;
+        }
+    }
+}
+
+/* The parser and HTML escaping give the same results whichever scan version is in use. */
+static void test_each_scan_version(void)
+{
+    const char *start = ez_scan_simd();
+    for (size_t k = 0; k < sizeof scan_versions / sizeof scan_versions[0]; k++) {
+        if (!ez_scan_use(scan_versions[k]))
+            continue;
+        test_parse_get_any_split();
+        test_parse_chunked_any_split();
+        test_parse_strict();
+
+        static const char pick[] = "abcdefgh <>&\"'xyz";
+        char s[200];
+        int bad = 0;
+        for (int round = 0; round < 2000; round++) {
+            size_t n = rng() % sizeof s;
+            for (size_t i = 0; i < n; i++)
+                s[i] = rng() % 6 ? 'x' : pick[rng() % (sizeof pick - 1)];
+            ez_buf got, want;
+            ez_buf_init(&got, 4096);
+            ez_buf_init(&want, 4096);
+            CHECK(ez_html_escape(&got, s, n) == 0);
+            naive_escape(&want, s, n);
+            bad += got.len != want.len || (got.len && memcmp(got.data, want.data, got.len) != 0);
+            ez_buf_free(&got);
+            ez_buf_free(&want);
+        }
+        CHECK(bad == 0);
+    }
+    CHECK(ez_scan_use(start));
+}
+
 static void test_query(void)
 {
     ez_arena a;
@@ -506,6 +952,7 @@ static void test_response(void)
 
 int main(void)
 {
+    printf("scanning with %s\n", ez_scan_simd());
     RUN(test_arena);
     RUN(test_buf);
     RUN(test_percent_decode);
@@ -515,6 +962,13 @@ int main(void)
     RUN(test_parse_pipelined);
     RUN(test_parse_bodies);
     RUN(test_parse_limits_and_attacks);
+    RUN(test_parse_strict);
+    RUN(test_parse_semantics);
+    RUN(test_parse_chunked_any_split);
+    RUN(test_parse_next_resets);
+    RUN(test_parse_header_name_bytes);
+    RUN(test_scan_matches_plain_c);
+    RUN(test_each_scan_version);
     RUN(test_query);
     RUN(test_router);
     RUN(test_static_paths);
