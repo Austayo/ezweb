@@ -48,6 +48,10 @@ size_t ez_base64_encode(const void *data, size_t len, char *out, bool url);
 long ez_base64_decode(const char *in, size_t len, uint8_t *out, size_t out_len, bool url);
 #define EZ_BASE64_LEN(n) ((((n) + 2) / 3) * 4 + 1) /* buffer size for n bytes, NUL included */
 
+/* SipHash-2-4: a fast keyed hash, for hash tables whose keys come from clients. Without the key
+ * nobody can pick inputs that collide. */
+uint64_t ez_siphash(const uint8_t key[16], const void *data, size_t len);
+
 /* Fills out with random bytes from the kernel. 0, or -1 if it can't (it never returns weak bytes). */
 int ez_random(void *out, size_t len);
 

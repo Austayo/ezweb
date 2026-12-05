@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int checks, failures;
 
@@ -1210,7 +1213,42 @@ static void test_crypto(void)
     uint8_t r1[32], r2[32];
     CHECK(ez_random(r1, sizeof r1) == 0 && ez_random(r2, sizeof r2) == 0 && memcmp(r1, r2, 32) != 0);
     CHECK(ez_equal_secret("abc", "abc", 3) && !ez_equal_secret("abc", "abd", 3) && ez_equal_secret("", "", 0));
+
+    /* SipHash-2-4, from the paper's test vectors: key 00..0f, messages 00..(n-1). */
+    uint8_t sk[16], sm[16];
+    for (int i = 0; i < 16; i++)
+        sk[i] = sm[i] = (uint8_t)i;
+    CHECK(ez_siphash(sk, sm, 0) == 0x726fdb47dd0e0e31ull);
+    CHECK(ez_siphash(sk, sm, 15) == 0xa129ca6149be45e5ull);
     free(million);
+}
+
+/* A process that dies holding a shared lock mustn't leave the others waiting forever. */
+static void test_shared_lock(void)
+{
+    pthread_mutex_t *m = ez_shm_new(4096);
+    CHECK(m && ez_shm_lock_init(m) == 0);
+    if (!m)
+        return;
+    int *counter = (int *)(void *)((char *)m + 1024);
+    pid_t pid = fork();
+    if (pid == 0) {
+        ez_shm_lock(m);
+        *counter = 1;
+        _exit(0); /* still holding it */
+    }
+    int st = 0;
+    CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && *counter == 1);
+    int level = ez_log_level;
+    ez_log_level = EZ_LOG_ERROR; /* the recovery warning is expected */
+    ez_shm_lock(m);
+    ez_log_level = level;
+    *counter = 2;
+    ez_shm_unlock(m);
+    ez_shm_lock(m);
+    CHECK(*counter == 2);
+    ez_shm_unlock(m);
+    munmap(m, 4096);
 }
 
 int main(void)
@@ -1238,6 +1276,7 @@ int main(void)
     RUN(test_response);
     RUN(test_coroutines);
     RUN(test_crypto);
+    RUN(test_shared_lock);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

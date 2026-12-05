@@ -69,17 +69,22 @@ add_library(ez STATIC
   src/coro.c
   src/crypto.c
   src/db.c
+  src/security.c
   src/worker.c
   src/master.c)
 target_include_directories(ez PUBLIC include PRIVATE src)
 target_link_libraries(ez PRIVATE ez_flags)
+# Shared-memory locks use pthreads, which glibc 2.34 and later keep in libc itself.
+find_package(Threads)
+if(Threads_FOUND)
+  target_link_libraries(ez PUBLIC Threads::Threads)
+endif()
 if(NOT EZ_SIMD)
   target_compile_definitions(ez PRIVATE EZ_NO_SIMD)
 endif()
 
 # Add-on libraries: each is built only when what it wraps is installed, and an app links only the
 # ones it uses. ezweb itself needs nothing but libc.
-find_package(Threads)
 find_package(SQLite3 QUIET)
 if(SQLite3_FOUND AND Threads_FOUND)
   add_library(ez_sqlite STATIC addons/sqlite/ez_sqlite.c)
@@ -92,6 +97,16 @@ endif()
 add_library(ez_pg STATIC addons/pg/ez_pg.c)
 target_include_directories(ez_pg PUBLIC addons/pg/include PRIVATE addons/pg)
 target_link_libraries(ez_pg PUBLIC ez PRIVATE ez_flags)
+# Password hashing (Argon2id) with libsodium.
+find_path(SODIUM_INCLUDE_DIR sodium.h)
+find_library(SODIUM_LIBRARY sodium)
+if(SODIUM_INCLUDE_DIR AND SODIUM_LIBRARY AND Threads_FOUND)
+  add_library(ez_password STATIC addons/password/ez_password.c)
+  target_include_directories(ez_password PUBLIC addons/password/include PRIVATE ${SODIUM_INCLUDE_DIR})
+  target_link_libraries(ez_password PUBLIC ez ${SODIUM_LIBRARY} Threads::Threads PRIVATE ez_flags)
+else()
+  message(STATUS "libsodium not found: skipping ez_password (apt install libsodium-dev)")
+endif()
 
 if(EZ_FUZZ)
   add_executable(fuzz_http fuzz/fuzz_http.c)
@@ -211,6 +226,23 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_pg_test PRIVATE ez_pg ez_flags m)
   add_test(NAME pg COMMAND ez_pg_test $<TARGET_FILE:ez_pg_fake> $<TARGET_FILE:ez_pg_app>)
   set_tests_properties(pg PROPERTIES TIMEOUT 120)
+
+  # Sessions, signing in, CSRF and rate limits, through a server with several workers.
+  add_executable(ez_security_app tests/security_app.c)
+  target_link_libraries(ez_security_app PRIVATE ez ez_flags)
+  add_executable(ez_security_test tests/security_test.c)
+  target_link_libraries(ez_security_test PRIVATE ez_flags)
+  add_test(NAME security COMMAND ez_security_test $<TARGET_FILE:ez_security_app>)
+  set_tests_properties(security PROPERTIES TIMEOUT 120)
+
+  if(TARGET ez_password)
+    add_executable(ez_password_app tests/password_app.c)
+    target_link_libraries(ez_password_app PRIVATE ez_password ez_flags)
+    add_executable(ez_password_test tests/password_test.c)
+    target_link_libraries(ez_password_test PRIVATE ez_password ez_flags)
+    add_test(NAME password COMMAND ez_password_test $<TARGET_FILE:ez_password_app>)
+    set_tests_properties(password PROPERTIES TIMEOUT 180)
+  endif()
 
   add_executable(ez_itest tests/itest.c)
   target_link_libraries(ez_itest PRIVATE ez_flags)

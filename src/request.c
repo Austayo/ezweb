@@ -2,6 +2,8 @@
  * splitting. */
 #include "ez_internal.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <string.h>
 
 ez_method ez_req_method(const ez_req *req)
@@ -156,6 +158,55 @@ bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out)
         }
     }
     return false;
+}
+
+/* The last address in the last X-Forwarded-For header (the one the proxy itself added), as a
+ * normalised address in the request's memory, or NULL when there's none or it isn't an address. */
+static const char *forwarded_for(ez_req *req)
+{
+    const ez_str *v = NULL;
+    for (size_t h = 0; h < req->nheaders; h++)
+        if (ez_str_ieq_cstr(req->headers[h].name, "x-forwarded-for"))
+            v = &req->headers[h].value;
+    if (!v)
+        return NULL;
+    const char *start = v->ptr, *end = v->ptr + v->len;
+    for (const char *p = start; p < end; p++)
+        if (*p == ',')
+            start = p + 1;
+    while (start < end && (*start == ' ' || *start == '\t'))
+        start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+    char text[INET6_ADDRSTRLEN];
+    size_t n = (size_t)(end - start);
+    if (n == 0 || n >= sizeof text)
+        return NULL;
+    memcpy(text, start, n);
+    text[n] = '\0';
+    unsigned char bin[16];
+    char *out = ez_arena_alloc(req->arena, INET6_ADDRSTRLEN);
+    if (!out)
+        return NULL;
+    if (inet_pton(AF_INET, text, bin) == 1)
+        return inet_ntop(AF_INET, bin, out, INET6_ADDRSTRLEN);
+    if (inet_pton(AF_INET6, text, bin) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED((struct in6_addr *)bin))
+            return inet_ntop(AF_INET, bin + 12, out, INET6_ADDRSTRLEN);
+        return inet_ntop(AF_INET6, bin, out, INET6_ADDRSTRLEN);
+    }
+    return NULL;
+}
+
+const char *ez_req_client_ip(ez_req *req)
+{
+    const char *peer = req->peer ? req->peer : "";
+    if (req->trust_proxy && (strncmp(peer, "127.", 4) == 0 || strcmp(peer, "::1") == 0)) {
+        const char *fwd = forwarded_for(req);
+        if (fwd)
+            return fwd;
+    }
+    return peer;
 }
 
 int ez_req_set_item(ez_req *req, const char *key, void *value)

@@ -4,6 +4,7 @@
 
 #include "ez/ez.h"
 
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -91,6 +92,7 @@ typedef struct ez_config {
     unsigned drain_timeout_ms;
     unsigned max_requests_per_conn;
     bool access_log;
+    bool trust_proxy; /* take the client address from X-Forwarded-For on loopback connections */
 } ez_config;
 
 /* ---- Byte scanning (scan.c): AVX2 or SSE2 on x86-64, NEON on aarch64, plain C elsewhere ---- */
@@ -213,6 +215,9 @@ struct ez_req {
         void *ctx;
     } on_end[EZ_MAX_ITEMS];
     size_t non_end;
+    const char *peer;         /* the client's address, as text */
+    bool trust_proxy;         /* --trust-proxy */
+    struct ez_sec_req *sec;   /* session and CSRF state (security.c), made when first needed */
 };
 
 /* Runs and forgets the request's ez_req_on_end() functions, newest first. */
@@ -293,9 +298,18 @@ struct ez_app {
     ez_run_mode run_mode;
     size_t stack_size; /* per request, in coroutine mode */
     struct ez_db *dbs; /* from ez_db_add() */
+    struct ez_security *sec; /* sessions, CSRF, rate limits (security.c) */
 };
 
 void ez_app_free(ez_app *app);
+/* Frees what ez_sessions(), ez_csrf() and ez_rate_new() set up, shared memory included. */
+void ez_security_free(ez_app *app);
+/* Memory shared by the master and every worker (mapped before they fork), and robust
+ * process-shared locks for it: when a process dies holding one, the next to lock it gets it. */
+void *ez_shm_new(size_t size);
+int ez_shm_lock_init(pthread_mutex_t *m);
+void ez_shm_lock(pthread_mutex_t *m);
+void ez_shm_unlock(pthread_mutex_t *m);
 
 /* ---- Databases (db.c) ---- */
 /* Closes this process's database connections: in the master before forking, and in a worker

@@ -53,6 +53,7 @@ int ez_set_run_mode(ez_app *app, ez_run_mode mode, size_t stack_size)
 void ez_app_free(ez_app *app)
 {
     ez_db_free_all(app);
+    ez_security_free(app);
     ez_router_free(&app->router);
     for (size_t i = 0; i < app->nmounts; i++) {
         close(app->mounts[i]->dirfd);
@@ -101,6 +102,8 @@ static void usage(FILE *f, const char *prog)
             "      --header-timeout MS     time allowed to send a request's headers (default 10000)\n"
             "      --keepalive-timeout MS  idle time before a keep-alive connection closes (default 5000)\n"
             "      --drain-timeout MS      time workers get to finish when stopping (default 10000)\n"
+            "      --trust-proxy           behind a reverse proxy on this machine: take the client's\n"
+            "                              address from X-Forwarded-For on loopback connections\n"
             "      --log-level LEVEL       error, warn, info or debug (default info)\n"
             "  -q, --quiet                 no access log\n"
             "  -h, --help                  this help\n"
@@ -142,7 +145,8 @@ enum {
     OPT_KEEPALIVE_TIMEOUT,
     OPT_DRAIN_TIMEOUT,
     OPT_LOG_LEVEL,
-    OPT_REQUEST_MEMORY
+    OPT_REQUEST_MEMORY,
+    OPT_TRUST_PROXY
 };
 
 /* Returns 0 to run, 1 to exit successfully (--help), 2 for a usage error. */
@@ -161,6 +165,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
         { "drain-timeout", required_argument, NULL, OPT_DRAIN_TIMEOUT },
         { "log-level", required_argument, NULL, OPT_LOG_LEVEL },
         { "request-memory", required_argument, NULL, OPT_REQUEST_MEMORY },
+        { "trust-proxy", no_argument, NULL, OPT_TRUST_PROXY },
         { "quiet", no_argument, NULL, 'q' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -229,6 +234,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
             else
                 goto bad;
             break;
+        case OPT_TRUST_PROXY: cfg->trust_proxy = true; break;
         case 'q': cfg->access_log = false; break;
         case 'h': usage(stdout, prog); return 1;
         default: usage(stderr, prog); return 2;

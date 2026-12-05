@@ -264,7 +264,10 @@ static void format_peer(const struct sockaddr_storage *ss, char *out, size_t n)
         inet_ntop(AF_INET, &a->sin_addr, addr, sizeof addr);
     } else if (ss->ss_family == AF_INET6) {
         const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)ss;
-        inet_ntop(AF_INET6, &a->sin6_addr, addr, sizeof addr);
+        if (IN6_IS_ADDR_V4MAPPED(&a->sin6_addr)) /* an IPv4 client on a dual-stack socket */
+            inet_ntop(AF_INET, &a->sin6_addr.s6_addr[12], addr, sizeof addr);
+        else
+            inet_ntop(AF_INET6, &a->sin6_addr, addr, sizeof addr);
     }
     snprintf(out, n, "%s", addr);
 }
@@ -607,6 +610,8 @@ static void handle_request(worker *w, conn *c)
     ez_req *req = &t->req;
     memset(req, 0, sizeof *req);
     req->arena = &c->arena;
+    req->peer = c->peer;
+    req->trust_proxy = w->cfg->trust_proxy;
     ez_res_init(&t->res, &c->body, &c->arena);
     t->t0 = ez_now_us();
     t->force_close = false;

@@ -112,6 +112,10 @@ bool ez_req_query(const ez_req *req, const char *name, ez_str *out);
 bool ez_req_form(const ez_req *req, const char *name, ez_str *out);
 /* A cookie the browser sent, by exact name. The value is returned as sent, without quotes. */
 bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out);
+/* The client's IP address as text, such as "192.0.2.7" or "2001:db8::1". When the server runs
+ * with --trust-proxy, a request that comes from a loopback address (a reverse proxy on the same
+ * machine) gives the last address in its X-Forwarded-For header instead. */
+const char *ez_req_client_ip(ez_req *req);
 /* Memory that lasts until the response has been built. NULL past the per-request limit. */
 void *ez_req_alloc(ez_req *req, size_t size);
 /* A small per-request store for passing data from middleware to handlers and pages. Keys are
