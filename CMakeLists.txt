@@ -72,6 +72,7 @@ add_library(ez STATIC
   src/security.c
   src/websocket.c
   src/sandbox.c
+  src/dev.c
   src/worker.c
   src/master.c)
 target_include_directories(ez PUBLIC include PRIVATE src)
@@ -260,6 +261,17 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_sandbox_test PRIVATE ez_flags)
   add_test(NAME sandbox COMMAND ez_sandbox_test $<TARGET_FILE:ez_sandbox_app>)
   set_tests_properties(sandbox PROPERTIES TIMEOUT 120)
+
+  # --dev: the reload script, reloading on static changes, restarting on a rebuild.
+  add_executable(ez_dev_app tests/dev_app.c)
+  target_link_libraries(ez_dev_app PRIVATE ez ez_flags)
+  add_executable(ez_dev_app2 tests/dev_app.c)
+  target_link_libraries(ez_dev_app2 PRIVATE ez ez_flags)
+  target_compile_definitions(ez_dev_app2 PRIVATE DEV_VERSION=2)
+  add_executable(ez_dev_test tests/dev_test.c)
+  target_link_libraries(ez_dev_test PRIVATE ez_flags)
+  add_test(NAME dev COMMAND ez_dev_test $<TARGET_FILE:ez_dev_app> $<TARGET_FILE:ez_dev_app2>)
+  set_tests_properties(dev PROPERTIES TIMEOUT 120)
 
   if(TARGET ez_password)
     add_executable(ez_password_app tests/password_app.c)

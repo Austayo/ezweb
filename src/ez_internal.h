@@ -95,6 +95,7 @@ typedef struct ez_config {
     bool access_log;
     bool trust_proxy; /* take the client address from X-Forwarded-For on loopback connections */
     bool no_sandbox;  /* --no-sandbox */
+    bool dev;         /* --dev */
 } ez_config;
 
 /* ---- Byte scanning (scan.c): AVX2 or SSE2 on x86-64, NEON on aarch64, plain C elsewhere ---- */
@@ -318,6 +319,34 @@ void ez_security_free(ez_app *app);
 int ez_sandbox_apply(const ez_app *app);
 void ez_sandbox_report(const ez_app *app, bool disabled);
 void ez_sandbox_free(ez_app *app);
+
+/* ---- Dev mode (dev.c) ---- */
+#define EZ_DEV_MAX_WATCHES 1024
+enum { EZ_DEV_IDLE, EZ_DEV_RESTART, EZ_DEV_RELOAD };
+typedef struct ez_dev_watch {
+    int fd;     /* inotify */
+    int exe_wd; /* the program's folder */
+    char exe_path[4096];
+    const char *exe_name; /* in exe_path */
+    uint64_t restart_at, reload_at; /* when quiet enough to act; 0 when nothing's pending */
+    struct ez_dev_watch_dir {
+        int wd;
+        char *path;
+    } *watches; /* static folders */
+    size_t nwatches;
+} ez_dev_watch;
+/* Adds /_ez/dev and the middleware that puts the reload script into HTML pages. */
+int ez_dev_setup(ez_app *app);
+int ez_dev_watch_start(ez_dev_watch *w, const ez_app *app);
+void ez_dev_watch_stop(ez_dev_watch *w);
+/* Reads what changed: EZ_DEV_RESTART when the program was rebuilt, EZ_DEV_RELOAD when static
+ * files changed, EZ_DEV_IDLE otherwise. */
+int ez_dev_poll(ez_dev_watch *w, uint64_t now);
+int ez_dev_reload_pages(void);
+/* Runs the new build in this process, handing over listen_fd. Returns only on failure. */
+void ez_dev_exec(const ez_dev_watch *w, char **argv, int listen_fd);
+/* The listening socket a restart handed over, or -1. */
+int ez_dev_inherited_listener(void);
 /* Memory shared by the master and every worker (mapped before they fork), and robust
  * process-shared locks for it: when a process dies holding one, the next to lock it gets it. */
 void *ez_shm_new(size_t size);

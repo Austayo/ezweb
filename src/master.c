@@ -105,6 +105,8 @@ static void usage(FILE *f, const char *prog)
             "      --drain-timeout MS      time workers get to finish when stopping (default 10000)\n"
             "      --trust-proxy           behind a reverse proxy on this machine: take the client's\n"
             "                              address from X-Forwarded-For on loopback connections\n"
+            "      --dev                   development: restart when the program is rebuilt, reload\n"
+            "                              pages in the browser, debug logging, bind 127.0.0.1\n"
             "      --no-sandbox            run workers without the sandbox the app asked for (to\n"
             "                              debug with gdb or strace)\n"
             "      --log-level LEVEL       error, warn, info or debug (default info)\n"
@@ -150,7 +152,8 @@ enum {
     OPT_LOG_LEVEL,
     OPT_REQUEST_MEMORY,
     OPT_TRUST_PROXY,
-    OPT_NO_SANDBOX
+    OPT_NO_SANDBOX,
+    OPT_DEV
 };
 
 /* Returns 0 to run, 1 to exit successfully (--help), 2 for a usage error. */
@@ -171,6 +174,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
         { "request-memory", required_argument, NULL, OPT_REQUEST_MEMORY },
         { "trust-proxy", no_argument, NULL, OPT_TRUST_PROXY },
         { "no-sandbox", no_argument, NULL, OPT_NO_SANDBOX },
+        { "dev", no_argument, NULL, OPT_DEV },
         { "quiet", no_argument, NULL, 'q' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -178,9 +182,13 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
     const char *prog = argc > 0 ? argv[0] : "ezweb";
     int opt;
     unsigned long long v;
+    bool bind_set = false, level_set = false;
     while ((opt = getopt_long(argc, argv, "b:p:w:u:qh", opts, NULL)) != -1) {
         switch (opt) {
-        case 'b': cfg->bind = optarg; break;
+        case 'b':
+            cfg->bind = optarg;
+            bind_set = true;
+            break;
         case 'p':
             if (parse_number(optarg, 0, 65535, &v) != 0)
                 goto bad;
@@ -228,6 +236,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
             cfg->drain_timeout_ms = (unsigned)v;
             break;
         case OPT_LOG_LEVEL:
+            level_set = true;
             if (strcmp(optarg, "error") == 0)
                 ez_log_level = EZ_LOG_ERROR;
             else if (strcmp(optarg, "warn") == 0)
@@ -241,10 +250,17 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
             break;
         case OPT_TRUST_PROXY: cfg->trust_proxy = true; break;
         case OPT_NO_SANDBOX: cfg->no_sandbox = true; break;
+        case OPT_DEV: cfg->dev = true; break;
         case 'q': cfg->access_log = false; break;
         case 'h': usage(stdout, prog); return 1;
         default: usage(stderr, prog); return 2;
         }
+    }
+    if (cfg->dev) {
+        if (!bind_set)
+            cfg->bind = "127.0.0.1"; /* /_ez/dev stays on this machine unless asked otherwise */
+        if (!level_set)
+            ez_log_level = EZ_LOG_DEBUG;
     }
     if (optind < argc) {
         fprintf(stderr, "%s: unexpected argument '%s'\n", prog, argv[optind]);
@@ -257,6 +273,8 @@ bad:
 }
 
 /* ---- Socket and privileges ---- */
+
+static void log_listener(int fd, const char *note);
 
 static int open_listener(const ez_config *cfg)
 {
@@ -290,15 +308,19 @@ static int open_listener(const ez_config *cfg)
         ez_log(EZ_LOG_ERROR, "can't listen on %s:%s: %s", cfg->bind, cfg->port, strerror(last_errno));
         return -1;
     }
+    log_listener(fd, "");
+    return fd;
+}
 
+static void log_listener(int fd, const char *note)
+{
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
     char host[NI_MAXHOST], serv[NI_MAXSERV];
     if (getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 &&
         getnameinfo((struct sockaddr *)&ss, sl, host, sizeof host, serv, sizeof serv,
                     NI_NUMERICHOST | NI_NUMERICSERV) == 0)
-        ez_log(EZ_LOG_INFO, "listening on %s port %s", host, serv);
-    return fd;
+        ez_log(EZ_LOG_INFO, "listening on %s port %s%s", host, serv, note);
 }
 
 static int drop_privileges(const char *user)
@@ -356,6 +378,44 @@ static pid_t spawn_worker(const ez_config *cfg, const ez_app *app, int lfd, unsi
     return pid;
 }
 
+/* --dev: stops every worker before the new build takes over, giving them two seconds. */
+static void stop_workers_now(slot *slots, unsigned n, pid_t *retiring, size_t *nretiring)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (slots[i].pid > 0)
+            kill(slots[i].pid, SIGTERM);
+    for (size_t i = 0; i < *nretiring; i++)
+        kill(retiring[i], SIGTERM);
+    uint64_t give_up = ez_now_ms() + 2000;
+    bool killed = false;
+    for (;;) {
+        bool any = false;
+        for (unsigned i = 0; i < n; i++) {
+            if (slots[i].pid > 0 && waitpid(slots[i].pid, NULL, WNOHANG) != 0)
+                slots[i].pid = 0;
+            any |= slots[i].pid > 0;
+        }
+        for (size_t i = 0; i < *nretiring;) {
+            if (waitpid(retiring[i], NULL, WNOHANG) != 0)
+                retiring[i] = retiring[--*nretiring];
+            else
+                i++;
+        }
+        if (!any && *nretiring == 0)
+            return;
+        if (!killed && ez_now_ms() >= give_up) {
+            for (unsigned i = 0; i < n; i++)
+                if (slots[i].pid > 0)
+                    kill(slots[i].pid, SIGKILL);
+            for (size_t i = 0; i < *nretiring; i++)
+                kill(retiring[i], SIGKILL);
+            killed = true;
+        }
+        struct timespec ts = { 0, 10 * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+}
+
 static void describe_exit(int status, char *out, size_t n)
 {
     if (WIFSIGNALED(status))
@@ -383,7 +443,17 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
         return 1;
     }
 
-    int lfd = open_listener(&cfg);
+    if (cfg.dev && ez_dev_setup(&app) != 0) {
+        ez_app_free(&app);
+        return 1;
+    }
+
+    int lfd = cfg.dev ? ez_dev_inherited_listener() : -1;
+    bool inherited = lfd >= 0; /* a --dev restart: already listening, already the right user */
+    if (inherited)
+        log_listener(lfd, " (kept across the restart)");
+    else
+        lfd = open_listener(&cfg);
     if (lfd < 0) {
         ez_app_free(&app);
         return 1;
@@ -398,7 +468,7 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
         } else {
             ez_log(EZ_LOG_WARN, "running as root; use --user to switch to an unprivileged account");
         }
-    } else if (cfg.user) {
+    } else if (cfg.user && !inherited) {
         ez_log(EZ_LOG_ERROR, "--user needs the server to be started as root");
         close(lfd);
         ez_app_free(&app);
@@ -429,6 +499,9 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     if (ez_pubsub_setup(cfg.workers) != 0)
         ez_log(EZ_LOG_WARN, "can't set up publishing between workers; ez_ws_publish() reaches one worker only");
 
+    ez_dev_watch dev;
+    bool dev_on = cfg.dev && ez_dev_watch_start(&dev, &app) == 0;
+
     uint64_t now = ez_now_ms();
     for (unsigned i = 0; i < cfg.workers; i++) {
         slots[i].pid = spawn_worker(&cfg, &app, lfd, i);
@@ -441,10 +514,25 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     bool stopping = false;
     uint64_t kill_at = 0;
     for (;;) {
-        struct timespec ts = { 0, 200 * 1000000L };
+        struct timespec ts = { 0, (dev_on ? 100 : 200) * 1000000L };
         siginfo_t si;
         int sig = sigtimedwait(&set, &si, &ts);
         now = ez_now_ms();
+
+        if (dev_on && !stopping && sig < 0) {
+            int what = ez_dev_poll(&dev, now);
+            if (what == EZ_DEV_RELOAD) {
+                ez_log(EZ_LOG_INFO, "--dev: static files changed; reloading pages");
+                (void)ez_dev_reload_pages();
+            } else if (what == EZ_DEV_RESTART) {
+                stop_workers_now(slots, cfg.workers, retiring, &nretiring);
+                ez_dev_exec(&dev, argv, lfd);
+                /* Still here: the new build didn't start. Carry on with this one. */
+                now = ez_now_ms();
+                for (unsigned i = 0; i < cfg.workers; i++)
+                    slots[i].respawn_at = now;
+            }
+        }
 
         if ((sig == SIGTERM || sig == SIGINT) && !stopping) {
             stopping = true;
@@ -531,6 +619,8 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
         }
     }
 
+    if (dev_on)
+        ez_dev_watch_stop(&dev);
     close(lfd);
     ez_pubsub_free();
     ez_app_free(&app);
