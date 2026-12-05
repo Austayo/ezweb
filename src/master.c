@@ -52,6 +52,7 @@ int ez_set_run_mode(ez_app *app, ez_run_mode mode, size_t stack_size)
 
 void ez_app_free(ez_app *app)
 {
+    ez_db_free_all(app);
     ez_router_free(&app->router);
     for (size_t i = 0; i < app->nmounts; i++) {
         close(app->mounts[i]->dirfd);
@@ -95,6 +96,8 @@ static void usage(FILE *f, const char *prog)
             "      --max-conns N           open connections per worker (default 1024)\n"
             "      --max-header-bytes N    request target plus headers (default 16k)\n"
             "      --max-body-bytes N      request body (default 1m)\n"
+            "      --request-memory N      memory one request may use, query results included\n"
+            "                              (default 1m)\n"
             "      --header-timeout MS     time allowed to send a request's headers (default 10000)\n"
             "      --keepalive-timeout MS  idle time before a keep-alive connection closes (default 5000)\n"
             "      --drain-timeout MS      time workers get to finish when stopping (default 10000)\n"
@@ -138,7 +141,8 @@ enum {
     OPT_HEADER_TIMEOUT,
     OPT_KEEPALIVE_TIMEOUT,
     OPT_DRAIN_TIMEOUT,
-    OPT_LOG_LEVEL
+    OPT_LOG_LEVEL,
+    OPT_REQUEST_MEMORY
 };
 
 /* Returns 0 to run, 1 to exit successfully (--help), 2 for a usage error. */
@@ -156,6 +160,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
         { "keepalive-timeout", required_argument, NULL, OPT_KEEPALIVE_TIMEOUT },
         { "drain-timeout", required_argument, NULL, OPT_DRAIN_TIMEOUT },
         { "log-level", required_argument, NULL, OPT_LOG_LEVEL },
+        { "request-memory", required_argument, NULL, OPT_REQUEST_MEMORY },
         { "quiet", no_argument, NULL, 'q' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -191,6 +196,11 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
             if (parse_number(optarg, 0, 1024ull * 1024 * 1024, &v) != 0)
                 goto bad;
             cfg->limits.max_body_bytes = (size_t)v;
+            break;
+        case OPT_REQUEST_MEMORY:
+            if (parse_number(optarg, 16 * 1024, 1024ull * 1024 * 1024, &v) != 0)
+                goto bad;
+            cfg->request_memory = (size_t)v;
             break;
         case OPT_HEADER_TIMEOUT:
             if (parse_number(optarg, 100, 600000, &v) != 0)
@@ -313,6 +323,8 @@ static void noop_handler(int sig)
 
 static pid_t spawn_worker(const ez_config *cfg, const ez_app *app, int lfd, unsigned idx)
 {
+    /* Connections opened during setup (and any threads behind them) stay out of the workers. */
+    ez_db_close_all(app);
     pid_t pid = fork();
     if (pid < 0) {
         ez_log(EZ_LOG_ERROR, "fork: %s", strerror(errno));

@@ -207,7 +207,16 @@ struct ez_req {
     } items[EZ_MAX_ITEMS];
     size_t nitems;
     ez_pipeline *pipeline; /* the pipeline running this request, for ez_res_defer() */
+    const char *db_error;  /* why its last database query failed */
+    struct {
+        void (*fn)(ez_req *req, void *ctx);
+        void *ctx;
+    } on_end[EZ_MAX_ITEMS];
+    size_t non_end;
 };
+
+/* Runs and forgets the request's ez_req_on_end() functions, newest first. */
+void ez_req_run_on_end(ez_req *req);
 
 /* Splits req->path into decoded segments. Returns 0, 400 for a malformed escape, or 414 for too
  * many segments. */
@@ -283,9 +292,16 @@ struct ez_app {
     void *status_page_ctx;
     ez_run_mode run_mode;
     size_t stack_size; /* per request, in coroutine mode */
+    struct ez_db *dbs; /* from ez_db_add() */
 };
 
 void ez_app_free(ez_app *app);
+
+/* ---- Databases (db.c) ---- */
+/* Closes this process's database connections: in the master before forking, and in a worker
+ * when it stops. */
+void ez_db_close_all(const ez_app *app);
+void ez_db_free_all(ez_app *app);
 
 /* ---- The request pipeline: middleware, then the handler ---- */
 struct ez_pipeline {
@@ -322,5 +338,8 @@ extern pid_t ez_master_pid;
 /* True in a worker process, where ez_watch_fd() and coroutine waits are available. */
 bool ez_in_worker(void);
 int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsigned idx);
+/* Resumes a request's coroutine from the event loop, soon: for waking a coroutine that paused
+ * itself with ez_coro_yield() while waiting for something other than a file descriptor. */
+void ez_worker_resume_soon(ez_coro *coro);
 
 #endif

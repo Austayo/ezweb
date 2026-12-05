@@ -119,6 +119,10 @@ void *ez_req_alloc(ez_req *req, size_t size);
  * or memory from ez_req_alloc). At most 8 keys. ez_req_set_item returns 0, or -1 when full. */
 int ez_req_set_item(ez_req *req, const char *key, void *value);
 void *ez_req_item(const ez_req *req, const char *key);
+/* Runs fn(req, ctx) when the request ends: after its response has been built, or if the worker
+ * stops first. For releasing what a request holds (a transaction, a lock). Registering the same
+ * fn and ctx twice runs it once. At most 8 per request; returns 0, or -1 when full. */
+int ez_req_on_end(ez_req *req, void (*fn)(ez_req *req, void *ctx), void *ctx);
 
 /* ---- Response ----
  * The status defaults to 200 and Content-Type to "text/plain; charset=utf-8". */

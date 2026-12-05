@@ -42,8 +42,8 @@ static int checks, failures;
         fflush(stdout);                                               \
     } while (0)
 
-static unsigned short port;
-static pid_t server_pid = -1;
+static unsigned short port __attribute__((unused));
+static pid_t server_pid __attribute__((unused)) = -1;
 
 static inline uint64_t now_ms(void)
 {

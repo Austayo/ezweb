@@ -67,12 +67,25 @@ add_library(ez STATIC
   src/view.c
   src/pipeline.c
   src/coro.c
+  src/db.c
   src/worker.c
   src/master.c)
 target_include_directories(ez PUBLIC include PRIVATE src)
 target_link_libraries(ez PRIVATE ez_flags)
 if(NOT EZ_SIMD)
   target_compile_definitions(ez PRIVATE EZ_NO_SIMD)
+endif()
+
+# Add-on libraries: each is built only when what it wraps is installed, and an app links only the
+# ones it uses. ezweb itself needs nothing but libc.
+find_package(Threads)
+find_package(SQLite3 QUIET)
+if(SQLite3_FOUND AND Threads_FOUND)
+  add_library(ez_sqlite STATIC addons/sqlite/ez_sqlite.c)
+  target_include_directories(ez_sqlite PUBLIC addons/sqlite/include)
+  target_link_libraries(ez_sqlite PUBLIC ez SQLite::SQLite3 Threads::Threads PRIVATE ez_flags)
+else()
+  message(STATUS "SQLite not found: skipping ez_sqlite (apt install libsqlite3-dev)")
 endif()
 
 if(EZ_FUZZ)
@@ -143,6 +156,21 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_async_test PRIVATE ez_flags)
   add_test(NAME async COMMAND ez_async_test $<TARGET_FILE:ez_async_app>)
   set_tests_properties(async PROPERTIES TIMEOUT 120)
+
+  # The database layer, with SQLite: in one process, then through a server in every run mode.
+  if(TARGET ez_sqlite)
+    add_executable(ez_db_unit tests/db_unit.c)
+    target_include_directories(ez_db_unit PRIVATE src)
+    target_link_libraries(ez_db_unit PRIVATE ez ez_sqlite ez_flags)
+    add_test(NAME db_unit COMMAND ez_db_unit)
+    set_tests_properties(db_unit PROPERTIES TIMEOUT 120)
+    add_executable(ez_db_app tests/db_app.c)
+    target_link_libraries(ez_db_app PRIVATE ez ez_sqlite ez_flags)
+    add_executable(ez_db_test tests/db_test.c)
+    target_link_libraries(ez_db_test PRIVATE ez_flags)
+    add_test(NAME db COMMAND ez_db_test $<TARGET_FILE:ez_db_app>)
+    set_tests_properties(db PROPERTIES TIMEOUT 180)
+  endif()
 
   add_executable(ez_itest tests/itest.c)
   target_link_libraries(ez_itest PRIVATE ez_flags)

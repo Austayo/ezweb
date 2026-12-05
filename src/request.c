@@ -176,6 +176,29 @@ int ez_req_set_item(ez_req *req, const char *key, void *value)
     return 0;
 }
 
+int ez_req_on_end(ez_req *req, void (*fn)(ez_req *req, void *ctx), void *ctx)
+{
+    if (!req || !fn)
+        return -1;
+    for (size_t i = 0; i < req->non_end; i++)
+        if (req->on_end[i].fn == fn && req->on_end[i].ctx == ctx)
+            return 0;
+    if (req->non_end >= EZ_MAX_ITEMS)
+        return -1;
+    req->on_end[req->non_end].fn = fn;
+    req->on_end[req->non_end].ctx = ctx;
+    req->non_end++;
+    return 0;
+}
+
+void ez_req_run_on_end(ez_req *req)
+{
+    while (req->non_end > 0) {
+        req->non_end--;
+        req->on_end[req->non_end].fn(req, req->on_end[req->non_end].ctx);
+    }
+}
+
 void *ez_req_item(const ez_req *req, const char *key)
 {
     for (size_t i = 0; key && i < req->nitems; i++)

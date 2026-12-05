@@ -50,6 +50,8 @@ typedef struct task {
     struct conn *conn;
     struct task *ready_next; /* finished deferred responses, waiting to be sent */
     bool queued;
+    struct task *resume_next; /* coroutines woken by ez_worker_resume_soon() */
+    bool resume_queued;
 } task;
 
 /* A coroutine waiting in ez_wait_fd(). It lives on that coroutine's stack. */
@@ -112,6 +114,7 @@ typedef struct worker {
     time_t date_sec;
     waiter *waiters;          /* coroutines in ez_wait_fd() */
     task *ready_head, *ready_tail;
+    task *resume_head, *resume_tail;
     struct ez_watch *dead_watches;
 } worker;
 
@@ -190,6 +193,8 @@ static void conn_close(worker *w, conn *c)
 {
     if (c->state == C_CLOSED)
         return;
+    if (c->state == C_HANDLING) /* only when stopping with a handler still waiting */
+        ez_req_run_on_end(&c->t.req);
     c->state = C_CLOSED;
     if (c->registered)
         epoll_ctl(w->ep, EPOLL_CTL_DEL, c->fd, NULL);
@@ -515,6 +520,7 @@ static void complete_request(worker *w, conn *c, bool async)
 
     if (w->cfg->access_log)
         log_access(c, req, res, bytes, t->t0);
+    ez_req_run_on_end(req);
     ez_arena_reset(&c->arena);
     begin_response(w, c);
     if (async && c->state == C_READING)
@@ -543,8 +549,34 @@ static void pipeline_done(ez_pipeline *p)
     w->ready_tail = t;
 }
 
+static void resume_task(worker *w, task *t);
+
+void ez_worker_resume_soon(ez_coro *coro)
+{
+    worker *w = the_worker;
+    task *t = coro ? ez_coro_arg(coro) : NULL;
+    if (!w || !t || t->coro != coro || t->resume_queued)
+        return;
+    t->resume_queued = true;
+    t->resume_next = NULL;
+    if (w->resume_tail)
+        w->resume_tail->resume_next = t;
+    else
+        w->resume_head = t;
+    w->resume_tail = t;
+}
+
 static void run_ready(worker *w)
 {
+    while (w->resume_head) {
+        task *t = w->resume_head;
+        w->resume_head = t->resume_next;
+        if (!w->resume_head)
+            w->resume_tail = NULL;
+        t->resume_queued = false;
+        if (t->coro && t->conn->state == C_HANDLING)
+            resume_task(w, t);
+    }
     while (w->ready_head) {
         task *t = w->ready_head;
         w->ready_head = t->ready_next;
@@ -987,6 +1019,8 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
 
     while (w.conns)
         conn_close(&w, w.conns);
+    free_dead(&w);
+    ez_db_close_all(app);
     free_dead(&w);
     ez_coro_pool_clear();
     close(w.sfd);
