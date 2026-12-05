@@ -112,6 +112,15 @@ if(NOT EZ_CSPC)
 endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EzPages.cmake)
 
+# The typed query generator. It checks queries with SQLite, so it's built when SQLite is installed;
+# a cross build needs a native copy (EZ_SQLC).
+set(EZ_SQLC "" CACHE FILEPATH "An ez_sqlc built for the build machine, for cross-compiling")
+if(NOT EZ_SQLC AND SQLite3_FOUND)
+  add_executable(ez_sqlc tools/ez_sqlc.c)
+  target_link_libraries(ez_sqlc PRIVATE SQLite::SQLite3 ez_flags)
+endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/EzQueries.cmake)
+
 # Examples and tests are only built when ezweb is the top-level project, not when an app pulls
 # it in with add_subdirectory().
 option(EZ_BUILD_EXAMPLES "Build the example apps" ${PROJECT_IS_TOP_LEVEL})
@@ -170,6 +179,20 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
     target_link_libraries(ez_db_test PRIVATE ez_flags)
     add_test(NAME db COMMAND ez_db_test $<TARGET_FILE:ez_db_app>)
     set_tests_properties(db PROPERTIES TIMEOUT 180)
+
+    # Typed queries: the generated code, and the generator's error messages.
+    add_executable(ez_queries_test tests/queries_test.c)
+    target_include_directories(ez_queries_test PRIVATE src)
+    target_link_libraries(ez_queries_test PRIVATE ez ez_sqlite ez_flags)
+    target_compile_definitions(ez_queries_test PRIVATE
+                               EZ_TEST_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/tests/queries/schema")
+    ez_add_queries(ez_queries_test SCHEMA tests/queries/schema NAME shop_queries QUERIES tests/queries/shop.sql)
+    add_test(NAME queries COMMAND ez_queries_test)
+    if(TARGET ez_sqlc)
+      add_executable(ez_sqlc_test tests/sqlc_test.c)
+      target_link_libraries(ez_sqlc_test PRIVATE ez_flags)
+      add_test(NAME sqlc COMMAND ez_sqlc_test $<TARGET_FILE:ez_sqlc>)
+    endif()
   endif()
 
   add_executable(ez_itest tests/itest.c)
