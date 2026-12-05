@@ -94,6 +94,7 @@ typedef struct ez_config {
     unsigned max_requests_per_conn;
     bool access_log;
     bool trust_proxy; /* take the client address from X-Forwarded-For on loopback connections */
+    bool no_sandbox;  /* --no-sandbox */
 } ez_config;
 
 /* ---- Byte scanning (scan.c): AVX2 or SSE2 on x86-64, NEON on aarch64, plain C elsewhere ---- */
@@ -305,11 +306,18 @@ struct ez_app {
     size_t stack_size; /* per request, in coroutine mode */
     struct ez_db *dbs; /* from ez_db_add() */
     struct ez_security *sec; /* sessions, CSRF, rate limits (security.c) */
+    struct ez_sandbox *sandbox; /* ez_sandbox() and ez_sandbox_allow() (sandbox.c) */
 };
 
 void ez_app_free(ez_app *app);
 /* Frees what ez_sessions(), ez_csrf() and ez_rate_new() set up, shared memory included. */
 void ez_security_free(ez_app *app);
+/* Sandbox (sandbox.c). Apply runs in each worker before it serves anything: 0 when applied (or
+ * not asked for), -1 when it couldn't be and the worker must not start. Report logs, in the
+ * master, what workers will get. */
+int ez_sandbox_apply(const ez_app *app);
+void ez_sandbox_report(const ez_app *app, bool disabled);
+void ez_sandbox_free(ez_app *app);
 /* Memory shared by the master and every worker (mapped before they fork), and robust
  * process-shared locks for it: when a process dies holding one, the next to lock it gets it. */
 void *ez_shm_new(size_t size);

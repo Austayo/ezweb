@@ -1238,6 +1238,10 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
         struct epoll_event pe = { .events = EPOLLIN, .data.ptr = &pubsub_tag };
         epoll_ctl(w.ep, EPOLL_CTL_ADD, pfd, &pe);
     }
+    if (!cfg->no_sandbox && ez_sandbox_apply(app) != 0) {
+        ez_log(EZ_LOG_ERROR, "can't sandbox this worker; not starting it");
+        return 1;
+    }
     resume_accept(&w);
     ez_log(EZ_LOG_INFO, "started (pid %d)", (int)getpid());
 

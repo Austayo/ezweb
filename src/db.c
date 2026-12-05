@@ -355,6 +355,8 @@ ez_db *ez_db_add(ez_app *app, const ez_db_driver *drv, const char *conninfo, uns
     db->pid = getpid();
     db->next = app->dbs;
     app->dbs = db;
+    if (drv->sandbox)
+        (void)drv->sandbox(app, db->conninfo);
     return db;
 }
 

@@ -60,6 +60,9 @@ struct ez_db_driver {
     int (*script)(void *conn, const char *sql, char *err, size_t errlen);
     /* Optional: the statement ez_db_begin() runs. NULL means "BEGIN". */
     const char *begin;
+    /* Optional: called by ez_db_add() to let the files connections need through the sandbox,
+     * with ez_sandbox_allow() (<ez/sandbox.h>). Returns 0, or -1 after logging why. */
+    int (*sandbox)(ez_app *app, const char *conninfo);
 };
 
 #ifdef __cplusplus

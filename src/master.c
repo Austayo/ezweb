@@ -54,6 +54,7 @@ void ez_app_free(ez_app *app)
 {
     ez_db_free_all(app);
     ez_security_free(app);
+    ez_sandbox_free(app);
     ez_router_free(&app->router);
     for (size_t i = 0; i < app->nmounts; i++) {
         close(app->mounts[i]->dirfd);
@@ -104,6 +105,8 @@ static void usage(FILE *f, const char *prog)
             "      --drain-timeout MS      time workers get to finish when stopping (default 10000)\n"
             "      --trust-proxy           behind a reverse proxy on this machine: take the client's\n"
             "                              address from X-Forwarded-For on loopback connections\n"
+            "      --no-sandbox            run workers without the sandbox the app asked for (to\n"
+            "                              debug with gdb or strace)\n"
             "      --log-level LEVEL       error, warn, info or debug (default info)\n"
             "  -q, --quiet                 no access log\n"
             "  -h, --help                  this help\n"
@@ -146,7 +149,8 @@ enum {
     OPT_DRAIN_TIMEOUT,
     OPT_LOG_LEVEL,
     OPT_REQUEST_MEMORY,
-    OPT_TRUST_PROXY
+    OPT_TRUST_PROXY,
+    OPT_NO_SANDBOX
 };
 
 /* Returns 0 to run, 1 to exit successfully (--help), 2 for a usage error. */
@@ -166,6 +170,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
         { "log-level", required_argument, NULL, OPT_LOG_LEVEL },
         { "request-memory", required_argument, NULL, OPT_REQUEST_MEMORY },
         { "trust-proxy", no_argument, NULL, OPT_TRUST_PROXY },
+        { "no-sandbox", no_argument, NULL, OPT_NO_SANDBOX },
         { "quiet", no_argument, NULL, 'q' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -235,6 +240,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
                 goto bad;
             break;
         case OPT_TRUST_PROXY: cfg->trust_proxy = true; break;
+        case OPT_NO_SANDBOX: cfg->no_sandbox = true; break;
         case 'q': cfg->access_log = false; break;
         case 'h': usage(stdout, prog); return 1;
         default: usage(stderr, prog); return 2;
@@ -419,6 +425,7 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     pid_t retiring[MAX_RETIRING];
     size_t nretiring = 0;
 
+    ez_sandbox_report(&app, cfg.no_sandbox);
     if (ez_pubsub_setup(cfg.workers) != 0)
         ez_log(EZ_LOG_WARN, "can't set up publishing between workers; ez_ws_publish() reaches one worker only");
 

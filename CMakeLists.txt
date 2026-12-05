@@ -71,6 +71,7 @@ add_library(ez STATIC
   src/db.c
   src/security.c
   src/websocket.c
+  src/sandbox.c
   src/worker.c
   src/master.c)
 target_include_directories(ez PUBLIC include PRIVATE src)
@@ -247,6 +248,18 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_ws_test PRIVATE ez_flags)
   add_test(NAME websocket COMMAND ez_ws_test $<TARGET_FILE:ez_ws_app>)
   set_tests_properties(websocket PROPERTIES TIMEOUT 120)
+
+  # The sandbox: refused system calls, files in and out of the allowed paths, --no-sandbox.
+  add_executable(ez_sandbox_app tests/sandbox_app.c)
+  target_link_libraries(ez_sandbox_app PRIVATE ez ez_flags)
+  if(TARGET ez_sqlite)
+    target_link_libraries(ez_sandbox_app PRIVATE ez_sqlite)
+    target_compile_definitions(ez_sandbox_app PRIVATE EZ_TEST_SQLITE)
+  endif()
+  add_executable(ez_sandbox_test tests/sandbox_test.c)
+  target_link_libraries(ez_sandbox_test PRIVATE ez_flags)
+  add_test(NAME sandbox COMMAND ez_sandbox_test $<TARGET_FILE:ez_sandbox_app>)
+  set_tests_properties(sandbox PROPERTIES TIMEOUT 120)
 
   if(TARGET ez_password)
     add_executable(ez_password_app tests/password_app.c)

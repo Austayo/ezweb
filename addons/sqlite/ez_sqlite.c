@@ -6,12 +6,14 @@
  * batches the thread waits, so at most one batch is held at a time. */
 #include "ez/sqlite.h"
 #include "ez/db_driver.h"
+#include "ez/sandbox.h"
 
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -771,6 +773,45 @@ static bool sq_broken(void *conn)
     return ((sq_conn *)conn)->broken;
 }
 
+/* Lets the database's folder through the sandbox: SQLite keeps its journal, WAL and shared-memory
+ * files next to the database. Read-only opens (file:...?mode=ro) get read access only. */
+static int sq_sandbox(ez_app *app, const char *conninfo)
+{
+    const char *p = conninfo;
+    size_t len = strlen(p);
+    bool ro = false;
+    if (strncmp(p, "file:", 5) == 0) {
+        p += 5;
+        const char *q = strchr(p, '?');
+        len = q ? (size_t)(q - p) : strlen(p);
+        if (q && strstr(q, "mode=memory"))
+            return 0;
+        ro = q && strstr(q, "mode=ro");
+        if (len >= 2 && p[0] == '/' && p[1] == '/') { /* file://host/path */
+            const char *slash = memchr(p + 2, '/', len - 2);
+            if (!slash)
+                return 0;
+            len -= (size_t)(slash - p);
+            p = slash;
+        }
+    }
+    if (len == 0 || (len == 8 && memcmp(p, ":memory:", 8) == 0))
+        return 0;
+    char dir[4096];
+    if (len >= sizeof dir)
+        return -1;
+    memcpy(dir, p, len);
+    dir[len] = '\0';
+    char *slash = strrchr(dir, '/');
+    if (!slash)
+        strcpy(dir, ".");
+    else if (slash == dir)
+        dir[1] = '\0';
+    else
+        *slash = '\0';
+    return ez_sandbox_allow(app, dir, ro ? EZ_SANDBOX_READ : EZ_SANDBOX_WRITE);
+}
+
 static const ez_db_driver sqlite_driver = {
     .name = "sqlite",
     .open = sq_open,
@@ -784,6 +825,7 @@ static const ez_db_driver sqlite_driver = {
     .broken = sq_broken,
     .script = sq_script,
     .begin = "BEGIN IMMEDIATE",
+    .sandbox = sq_sandbox,
 };
 
 const ez_db_driver *ez_sqlite_driver(void)
