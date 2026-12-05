@@ -67,6 +67,7 @@ add_library(ez STATIC
   src/view.c
   src/pipeline.c
   src/coro.c
+  src/crypto.c
   src/db.c
   src/worker.c
   src/master.c)
@@ -87,6 +88,10 @@ if(SQLite3_FOUND AND Threads_FOUND)
 else()
   message(STATUS "SQLite not found: skipping ez_sqlite (apt install libsqlite3-dev)")
 endif()
+# Postgres: the driver speaks the wire protocol itself, so it needs nothing installed.
+add_library(ez_pg STATIC addons/pg/ez_pg.c)
+target_include_directories(ez_pg PUBLIC addons/pg/include PRIVATE addons/pg)
+target_link_libraries(ez_pg PUBLIC ez PRIVATE ez_flags)
 
 if(EZ_FUZZ)
   add_executable(fuzz_http fuzz/fuzz_http.c)
@@ -194,6 +199,18 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
       add_test(NAME sqlc COMMAND ez_sqlc_test $<TARGET_FILE:ez_sqlc>)
     endif()
   endif()
+
+  # Postgres, against a pretend server (tests/pg_fake.c), so it runs where Postgres isn't installed.
+  add_executable(ez_pg_fake tests/pg_fake.c)
+  target_include_directories(ez_pg_fake PRIVATE addons/pg)
+  target_link_libraries(ez_pg_fake PRIVATE ez_pg ez_flags)
+  add_executable(ez_pg_app tests/pg_app.c)
+  target_link_libraries(ez_pg_app PRIVATE ez_pg ez_flags)
+  add_executable(ez_pg_test tests/pg_test.c)
+  target_include_directories(ez_pg_test PRIVATE src addons/pg)
+  target_link_libraries(ez_pg_test PRIVATE ez_pg ez_flags m)
+  add_test(NAME pg COMMAND ez_pg_test $<TARGET_FILE:ez_pg_fake> $<TARGET_FILE:ez_pg_app>)
+  set_tests_properties(pg PROPERTIES TIMEOUT 120)
 
   add_executable(ez_itest tests/itest.c)
   target_link_libraries(ez_itest PRIVATE ez_flags)

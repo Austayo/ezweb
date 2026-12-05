@@ -1,0 +1,112 @@
+/* A test app for the Postgres driver, run against pg_fake. Used by pg_test.c.
+ *
+ * Environment: PG_CONNINFO, and PG_MODE=coroutine for coroutine mode. */
+#include <ez/db.h>
+#include <ez/pg.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static ez_db *db; /* 2 connections */
+
+static int fast_page(ez_req *req, ez_res *res, void *ctx)
+{
+    (void)req;
+    (void)ctx;
+    return ez_res_puts(res, "fast\n");
+}
+
+static int sleep_page(ez_req *req, ez_res *res, void *ctx)
+{
+    (void)ctx;
+    ez_str ms;
+    if (!ez_req_query(req, "ms", &ms) || ms.len > 6)
+        return ez_res_error(res, 400);
+    char sql[32];
+    snprintf(sql, sizeof sql, "SLEEP %.*s", (int)ms.len, ms.ptr);
+    ez_rows *rows = ez_db_query(req, db, sql, NULL, 0);
+    if (!rows) {
+        ez_res_status(res, 503);
+        return ez_res_printf(res, "db error: %s\n", ez_db_error(req));
+    }
+    return ez_res_printf(res, "%s\n", ez_rows_text(rows, 0, 0).ptr);
+}
+
+static int echo_page(ez_req *req, ez_res *res, void *ctx)
+{
+    (void)ctx;
+    ez_str v;
+    if (!ez_req_query(req, "v", &v))
+        return ez_res_error(res, 400);
+    ez_rows *rows = ez_db_query(req, db, "ECHO", (ez_db_value[]){ ez_db_str(v), ez_db_int(42) }, 2);
+    if (!rows)
+        return -1;
+    ez_res_puts(res, "echo ");
+    ez_res_out_str(res, ez_rows_text(rows, 0, 0));
+    return ez_res_printf(res, " %lld\n", ez_rows_int(rows, 0, 1));
+}
+
+typedef struct later {
+    ez_defer *defer;
+    ez_res *res;
+} later;
+
+static void slept(ez_req *req, ez_rows *rows, const char *err, void *ctx)
+{
+    (void)req;
+    later *l = ctx;
+    if (rows)
+        ez_res_printf(l->res, "cb %s\n", ez_rows_text(rows, 0, 0).ptr);
+    else {
+        ez_res_status(l->res, 503);
+        ez_res_printf(l->res, "cb error: %s\n", err);
+    }
+    ez_defer_done(l->defer, 0);
+}
+
+static int cb_sleep_page(ez_req *req, ez_res *res, void *ctx)
+{
+    (void)ctx;
+    ez_str ms;
+    if (!ez_req_query(req, "ms", &ms) || ms.len > 6)
+        return ez_res_error(res, 400);
+    later *l = ez_req_alloc(req, sizeof *l);
+    char *sql = ez_req_alloc(req, 32);
+    if (!l || !sql)
+        return -1;
+    snprintf(sql, 32, "SLEEP %.*s", (int)ms.len, ms.ptr);
+    l->res = res;
+    l->defer = ez_res_defer(req);
+    if (!l->defer || ez_db_query_cb(req, db, sql, NULL, 0, slept, l) != 0) {
+        if (l->defer)
+            ez_defer_done(l->defer, -1);
+        return l->defer ? 0 : -1;
+    }
+    return 0;
+}
+
+static int setup(ez_app *app)
+{
+    const char *conninfo = getenv("PG_CONNINFO");
+    const char *mode = getenv("PG_MODE");
+    if (!conninfo)
+        return -1;
+    bool coro = mode && strcmp(mode, "coroutine") == 0;
+    if (ez_set_run_mode(app, coro ? EZ_RUN_COROUTINE : EZ_RUN_INLINE, 0) != 0)
+        return -1;
+    db = ez_db_add(app, ez_pg_driver(), conninfo, 2);
+    if (!db)
+        return -1;
+    if (ez_route(app, EZ_GET, "/fast", fast_page, NULL) != 0 ||
+        ez_route(app, EZ_GET, "/sleep", sleep_page, NULL) != 0 ||
+        ez_route(app, EZ_GET, "/cb-sleep", cb_sleep_page, NULL) != 0 ||
+        ez_route(app, EZ_GET, "/echo", echo_page, NULL) != 0)
+        return -1;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    return ez_main(argc, argv, setup);
+}

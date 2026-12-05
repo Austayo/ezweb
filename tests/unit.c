@@ -1,6 +1,7 @@
 /* Unit tests for the pieces that don't need a socket: memory, text helpers, request parsing,
  * routing, static path checks and response building. */
 #include "ez_internal.h"
+#include "ez/crypto.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -1093,6 +1094,125 @@ static void test_coroutines(void)
     CHECK(!ez_coro_use("nonsense"));
 }
 
+/* ---- Crypto, against published test vectors ---- */
+
+static bool hex_is(const uint8_t *p, size_t n, const char *hex)
+{
+    char buf[256];
+    for (size_t i = 0; i < n && i < 127; i++)
+        snprintf(buf + 2 * i, 3, "%02x", p[i]);
+    buf[2 * (n < 127 ? n : 127)] = '\0';
+    bool ok = strcmp(buf, hex) == 0;
+    if (!ok)
+        fprintf(stderr, "  got  %s\n  want %s\n", buf, hex);
+    return ok;
+}
+
+static void test_crypto(void)
+{
+    static const char abc448[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    char *million = malloc(1000000);
+    CHECK(million != NULL);
+    if (!million)
+        return;
+    memset(million, 'a', 1000000);
+
+    /* SHA-1, FIPS 180 examples. */
+    uint8_t s1[EZ_SHA1_LEN];
+    ez_sha1("abc", 3, s1);
+    CHECK(hex_is(s1, sizeof s1, "a9993e364706816aba3e25717850c26c9cd0d89d"));
+    ez_sha1("", 0, s1);
+    CHECK(hex_is(s1, sizeof s1, "da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+    ez_sha1(abc448, strlen(abc448), s1);
+    CHECK(hex_is(s1, sizeof s1, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
+    ez_sha1(million, 1000000, s1);
+    CHECK(hex_is(s1, sizeof s1, "34aa973cd4c4daa4f61eeb2bdbad27316534016f"));
+
+    /* SHA-256, the same examples, then in uneven pieces. */
+    uint8_t s2[EZ_SHA256_LEN];
+    ez_sha256("abc", 3, s2);
+    CHECK(hex_is(s2, sizeof s2, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    ez_sha256("", 0, s2);
+    CHECK(hex_is(s2, sizeof s2, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    ez_sha256(abc448, strlen(abc448), s2);
+    CHECK(hex_is(s2, sizeof s2, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    ez_sha256(million, 1000000, s2);
+    CHECK(hex_is(s2, sizeof s2, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+    ez_sha256_ctx c;
+    ez_sha256_init(&c);
+    for (size_t off = 0, step = 1; off < 1000000; off += step, step = step * 7 % 997 + 1)
+        ez_sha256_update(&c, million + off, off + step > 1000000 ? 1000000 - off : step);
+    ez_sha256_final(&c, s2);
+    CHECK(hex_is(s2, sizeof s2, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+    /* Every length around the padding boundaries agrees between one call and byte by byte. */
+    int agree = 0;
+    for (size_t n = 0; n < 200; n++) {
+        uint8_t one[EZ_SHA256_LEN], pieces[EZ_SHA256_LEN];
+        ez_sha256(abc448, n < strlen(abc448) ? n : strlen(abc448), one);
+        ez_sha256_init(&c);
+        for (size_t i = 0; i < n && i < strlen(abc448); i++)
+            ez_sha256_update(&c, abc448 + i, 1);
+        ez_sha256_final(&c, pieces);
+        agree += memcmp(one, pieces, sizeof one) == 0;
+    }
+    CHECK(agree == 200);
+
+    /* HMAC-SHA256, RFC 4231 cases 1, 2 and 6 (a key longer than a block). */
+    uint8_t key[131];
+    memset(key, 0x0b, 20);
+    ez_hmac_sha256(key, 20, "Hi There", 8, s2);
+    CHECK(hex_is(s2, sizeof s2, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"));
+    ez_hmac_sha256("Jefe", 4, "what do ya want for nothing?", 28, s2);
+    CHECK(hex_is(s2, sizeof s2, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+    memset(key, 0xaa, sizeof key);
+    ez_hmac_sha256(key, sizeof key, "Test Using Larger Than Block-Size Key - Hash Key First", 54, s2);
+    CHECK(hex_is(s2, sizeof s2, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+
+    /* PBKDF2-HMAC-SHA256: RFC 7914 section 11, and the widely used "password"/"salt" ones. */
+    uint8_t dk[64];
+    ez_pbkdf2_sha256("passwd", 6, "salt", 4, 1, dk, 64);
+    CHECK(hex_is(dk, 64, "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+                         "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"));
+    ez_pbkdf2_sha256("Password", 8, "NaCl", 4, 80000, dk, 64);
+    CHECK(hex_is(dk, 64, "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56"
+                         "a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"));
+    ez_pbkdf2_sha256("password", 8, "salt", 4, 4096, dk, 32);
+    CHECK(hex_is(dk, 32, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"));
+
+    /* base64, RFC 4648 section 10, and the URL-safe form. */
+    static const char *const plain[] = { "", "f", "fo", "foo", "foob", "fooba", "foobar" };
+    static const char *const enc[] = { "", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy" };
+    static const char *const enc_url[] = { "", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy" };
+    for (int i = 0; i < 7; i++) {
+        char out[16];
+        uint8_t back[16];
+        size_t n = strlen(plain[i]);
+        CHECK(ez_base64_encode(plain[i], n, out, false) == strlen(enc[i]) && strcmp(out, enc[i]) == 0);
+        CHECK(ez_base64_decode(enc[i], strlen(enc[i]), back, sizeof back, false) == (long)n &&
+              memcmp(back, plain[i], n) == 0);
+        CHECK(ez_base64_encode(plain[i], n, out, true) == strlen(enc_url[i]) && strcmp(out, enc_url[i]) == 0);
+        CHECK(ez_base64_decode(enc_url[i], strlen(enc_url[i]), back, sizeof back, true) == (long)n &&
+              memcmp(back, plain[i], n) == 0);
+    }
+    char out[8];
+    uint8_t back[8];
+    CHECK(ez_base64_encode("\xfb\xff", 2, out, false) == 4 && strcmp(out, "+/8=") == 0);
+    CHECK(ez_base64_encode("\xfb\xff", 2, out, true) == 3 && strcmp(out, "-_8") == 0);
+    CHECK(ez_base64_decode("Zm9", 3, back, sizeof back, false) == -1);   /* not a multiple of 4 */
+    CHECK(ez_base64_decode("Zm=v", 4, back, sizeof back, false) == -1);  /* padding inside */
+    CHECK(ez_base64_decode("Zh==", 4, back, sizeof back, false) == -1);  /* stray bits */
+    CHECK(ez_base64_decode("Zm9v", 4, back, 2, false) == -1);            /* too small */
+    CHECK(ez_base64_decode("-_8", 3, back, sizeof back, false) == -1);   /* wrong alphabet */
+    CHECK(ez_base64_decode("+/8", 3, back, sizeof back, true) == -1);
+    CHECK(ez_base64_decode("Z", 1, back, sizeof back, true) == -1);
+
+    /* Random bytes, and comparing secrets. */
+    uint8_t r1[32], r2[32];
+    CHECK(ez_random(r1, sizeof r1) == 0 && ez_random(r2, sizeof r2) == 0 && memcmp(r1, r2, 32) != 0);
+    CHECK(ez_equal_secret("abc", "abc", 3) && !ez_equal_secret("abc", "abd", 3) && ez_equal_secret("", "", 0));
+    free(million);
+}
+
 int main(void)
 {
     printf("scanning with %s\n", ez_scan_simd());
@@ -1117,6 +1237,7 @@ int main(void)
     RUN(test_static_paths);
     RUN(test_response);
     RUN(test_coroutines);
+    RUN(test_crypto);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
