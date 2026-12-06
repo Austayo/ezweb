@@ -377,7 +377,12 @@ You may use, copy, change and share ezweb under the Apache License's terms. The 
 removes the right to sell it: to provide others, for a fee, a product or service whose value
 derives entirely or substantially from ezweb's functionality (including hosting, consulting or
 support related to it). Because of that condition, ezweb is source-available rather than open
-source. The [LICENSE](LICENSE) file has the full terms; the documentation's Licence page explains
+source.
+
+**You may sell what you build with ezweb.** Selling an app or website built with ezweb, being paid
+to build one, or charging to host or support one is not selling ezweb, and the copyright holder
+will not treat it as such. What is ruled out is selling ezweb itself, or something whose value is
+ezweb, such as a renamed copy or a paid ezweb hosting or support service. The [LICENSE](LICENSE) file has the full terms; the documentation's Licence page explains
 them in plain language.
 
 ezweb includes no code from other projects. Its differential fuzzer and benchmark compare it
