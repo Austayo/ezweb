@@ -306,6 +306,34 @@ static bool start(const char *cert, const char *key, const char *workers, const 
     return start_server_args((char *const *)args, LOG);
 }
 
+/* Stops the server, expecting it to exit with status 0. If it doesn't, says how it ended and
+ * shows the end of its log, which is all there is to go on when this fails in CI. */
+static bool stopped(void)
+{
+    int st = stop_server(5000);
+    if (st == 0)
+        return true;
+    if (st == -1)
+        fprintf(stderr, "  the server didn't stop within 5 s\n");
+    else if (WIFEXITED(st))
+        fprintf(stderr, "  the server exited with status %d\n", WEXITSTATUS(st));
+    else if (WIFSIGNALED(st))
+        fprintf(stderr, "  the server was killed by signal %d\n", WTERMSIG(st));
+    FILE *f = fopen(LOG, "r");
+    static char buf[1 << 18];
+    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f)
+        fclose(f);
+    buf[n] = '\0';
+    const char *from = buf;
+    int lines = 0;
+    for (size_t i = n; i > 0 && lines <= 40; i--)
+        if (buf[i - 1] == '\n' && ++lines > 40)
+            from = buf + i;
+    fprintf(stderr, "  the end of its log:\n%s", from);
+    return false;
+}
+
 /* Runs the app expecting it not to start. Returns its wait status, or -1 if it was still running
  * after 10 s. */
 static int run_to_exit(const char *const args[])
@@ -1287,7 +1315,7 @@ int main(int argc, char **argv)
         RUN(test_bodies);
         RUN(test_websocket);
         RUN(test_not_tls);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the server didn't start; see " LOG);
     }
@@ -1296,14 +1324,14 @@ int main(int argc, char **argv)
     setenv("TLS_ORDER", "chacha", 1);
     if (start(P.ec, P.ec_key, "1", NULL)) {
         RUN(test_order_chacha);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the ChaCha20-first server didn't start");
     }
     setenv("TLS_ORDER", "aes", 1);
     if (start(P.ec, P.ec_key, "1", NULL)) {
         RUN(test_order_aes);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the AES-first server didn't start");
     }
@@ -1313,7 +1341,7 @@ int main(int argc, char **argv)
     setenv("TLS_HSTS", "600", 1);
     if (start(P.ec, P.ec_key, "1", NULL)) {
         RUN(test_tls13_only_and_hsts);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the TLS 1.3 server didn't start");
     }
@@ -1322,7 +1350,7 @@ int main(int argc, char **argv)
 
     if (start(P.rsa, P.rsa_key, "2", NULL)) {
         RUN(test_rsa);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the RSA server didn't start");
     }
@@ -1333,28 +1361,28 @@ int main(int argc, char **argv)
     const char *redirect_args[] = { "--http-port", http_s, "--acme-dir", P.acme, NULL };
     if (start(P.ec, P.ec_key, "1", redirect_args)) {
         RUN(test_redirect);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the server with a redirect listener didn't start");
     }
 
     if (start(P.ec, P.ec_key, "4", NULL)) {
         RUN(test_resumption);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the four-worker server didn't start");
     }
 
     if (renew(1, P.ec, P.ec_key) && start(P.live, P.live_key, "2", NULL)) {
         RUN(test_reload);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the server for reloading didn't start");
     }
 
     if (start(P.both, P.both, "2", NULL)) {
         RUN(test_key_isolation);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the server with the key in the certificate file didn't start");
     }
@@ -1362,7 +1390,7 @@ int main(int argc, char **argv)
     setenv("TLS_SANDBOX", "1", 1);
     if (start(P.ec, P.ec_key, "2", NULL)) {
         RUN(test_sandboxed);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the sandboxed server didn't start");
     }
@@ -1380,7 +1408,7 @@ int main(int argc, char **argv)
         if (mkdir(P.priv, 0700) == 0 && copy_file(P.ec, P.priv_cert) && copy_file(P.ec_key, P.priv_key) &&
             chmod(P.priv_key, 0600) == 0 && start(P.priv_cert, P.priv_key, "2", as_nobody)) {
             RUN(test_as_root);
-            CHECK(stop_server(5000) == 0);
+            CHECK(stopped());
         } else {
             CHECK(!"the server started as root didn't start");
         }
@@ -1393,7 +1421,7 @@ int main(int argc, char **argv)
         const char *debug[] = { "--log-level", "debug", NULL };
         if (start(P.ec, P.ec_key, "1", debug)) {
             RUN(test_kernel_tls);
-            CHECK(stop_server(5000) == 0);
+            CHECK(stopped());
         } else {
             CHECK(!"the server for kernel TLS didn't start");
         }
@@ -1404,7 +1432,7 @@ int main(int argc, char **argv)
 
     if (start(NULL, NULL, "1", NULL)) {
         RUN(test_plain_without_cert);
-        CHECK(stop_server(5000) == 0);
+        CHECK(stopped());
     } else {
         CHECK(!"the server without a certificate didn't start");
     }
