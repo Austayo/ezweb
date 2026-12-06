@@ -75,8 +75,8 @@ const site_page site_pages[] = {
       "What is built, what comes next, and what has been tested where.",
       "milestones plan status done todo progress database security TLS WebSockets", SITE_NONE },
     { "Project", "/licence", "Licence",
-      "Apache License 2.0 with the Commons Clause: what you may do with ezweb, and what you may not.",
-      "licence license Apache Commons Clause sell resale copyright source-available llhttp", SITE_NONE },
+      "Apache License 2.0 with the Commons Clause: what you may do with ezweb, what you may not, and selling apps you build with it.",
+      "licence license Apache Commons Clause sell selling resale commercial apps copyright source-available llhttp", SITE_NONE },
 };
 
 const size_t site_npages = sizeof site_pages / sizeof site_pages[0];
