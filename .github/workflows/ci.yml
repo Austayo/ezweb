@@ -30,11 +30,15 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
+      # The optional packages are all installed so nothing is skipped: libsqlite3-dev for ez_sqlite
+      # and ez_sqlc, libsodium-dev for ez_password, pkg-config and libllhttp-dev for the parser
+      # benchmark.
       - name: Install build tools
         working-directory: /
         run: |
           apt-get update
-          apt-get install -y build-essential cmake ninja-build pkg-config clang libllhttp-dev python3
+          apt-get install -y build-essential cmake ninja-build clang python3 \
+            libsqlite3-dev libsodium-dev pkg-config libllhttp-dev
 
       - uses: actions/checkout@v7
         with:
