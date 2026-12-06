@@ -65,6 +65,9 @@ typedef struct client {
     int fd;
     char *buf;
     size_t len, cap;
+    /* When set, reads go through this instead of recv(): TLS, say. Same returns as recv(). */
+    ssize_t (*read_fn)(void *ctx, void *buf, size_t n);
+    void *read_ctx;
 } client;
 
 typedef struct resp {
@@ -140,7 +143,8 @@ static inline ssize_t client_fill(client *c)
         c->cap = ncap;
     }
     for (;;) {
-        ssize_t r = recv(c->fd, c->buf + c->len, c->cap - c->len, 0);
+        ssize_t r = c->read_fn ? c->read_fn(c->read_ctx, c->buf + c->len, c->cap - c->len)
+                               : recv(c->fd, c->buf + c->len, c->cap - c->len, 0);
         if (r < 0 && errno == EINTR)
             continue;
         if (r > 0)

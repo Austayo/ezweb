@@ -15,15 +15,17 @@
   <li>whatever it allocates is copied into every worker, so read-only tables built there cost nothing per request;</li>
   <li>a change a worker makes to a global variable later is seen only by that worker. Sessions, rate limits and WebSocket topics live in shared memory and are seen by every worker; keep other shared state in the database, not in globals.</li>
 </ul>
+<p>With <a href="/https">HTTPS</a> there is one more process: the key process, started by the master before the workers, which holds the private key and signs handshakes for them.</p>
 <p>All workers wait on the same listening socket. A new connection wakes exactly one of them (<code>EPOLLEXCLUSIVE</code>), and that worker keeps the connection until it closes.</p>
 
 <h2 id="signals">Signals</h2>
 <table>
   <thead><tr><th>Event</th><th>What happens</th></tr></thead>
   <tbody>
-    <tr><td><code>SIGHUP</code> to the master</td><td><strong>Rolling restart.</strong> New workers start, and the old ones stop accepting connections, finish the requests they have, and exit. No request is dropped. The new workers are forked from the running master, so they run the same program with the same setup: a rolling restart gives you fresh processes, not new code. To run a new build, restart the server (see <a href="/deploy#upgrade">Deployment</a>).</td></tr>
+    <tr><td><code>SIGHUP</code> to the master</td><td><strong>Rolling restart.</strong> New workers start, and the old ones stop accepting connections, finish the requests they have, and exit. No request is dropped. The new workers are forked from the running master, so they run the same program with the same setup: a rolling restart gives you fresh processes, not new code. To run a new build, restart the server (see <a href="/deploy#upgrade">Deployment</a>). With HTTPS, the certificate and key are read again first.</td></tr>
     <tr><td><code>SIGTERM</code> or <code>SIGINT</code> (Ctrl+C)</td><td><strong>Graceful stop.</strong> Workers stop accepting, finish what they are doing, and exit. Any still running two seconds after <code>--drain-timeout</code> (10 s by default) are killed.</td></tr>
     <tr><td>A worker crashes</td><td>The master logs how it died and starts a replacement straight away. If the worker had been running for less than a second, it waits a second first, so a worker that crashes on start-up can't spin the CPU.</td></tr>
+    <tr><td>The HTTPS key process dies</td><td>The master stops the server with exit status 1, because no new connection could be set up without it. A service manager restarts it.</td></tr>
     <tr><td>The master dies</td><td>The kernel sends the workers <code>SIGTERM</code> (<code>PR_SET_PDEATHSIG</code>), so no orphaned workers are left serving.</td></tr>
   </tbody>
 </table>

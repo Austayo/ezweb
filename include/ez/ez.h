@@ -116,6 +116,9 @@ bool ez_req_cookie(const ez_req *req, const char *name, ez_str *out);
  * with --trust-proxy, a request that comes from a loopback address (a reverse proxy on the same
  * machine) gives the last address in its X-Forwarded-For header instead. */
 const char *ez_req_client_ip(ez_req *req);
+/* True when the request came over HTTPS: to this server, or (with --trust-proxy) to a reverse
+ * proxy on this machine that says so in X-Forwarded-Proto. */
+bool ez_req_is_https(const ez_req *req);
 /* Memory that lasts until the response has been built. NULL past the per-request limit. */
 void *ez_req_alloc(ez_req *req, size_t size);
 /* A NUL-terminated copy of s in the same memory, for functions that take a C string (a form
@@ -162,13 +165,13 @@ typedef struct ez_cookie_opts {
     const char *path;      /* default "/" */
     const char *domain;    /* default: none, so only this host gets it */
     long max_age;          /* seconds; 0 means until the browser closes, -1 deletes the cookie */
-    bool secure;           /* only send over HTTPS */
+    bool secure;           /* only send over HTTPS (always on in answers to HTTPS requests) */
     bool allow_script;     /* let page scripts read it (off by default: HttpOnly) */
-    const char *same_site; /* "Lax" (default), "Strict" or "None" (needs secure) */
+    const char *same_site; /* "Lax" (default), "Strict" or "None" (needs secure or HTTPS) */
 } ez_cookie_opts;
 /* Adds a Set-Cookie header. opts may be NULL for the defaults. Refuses names that aren't tokens,
  * values with characters cookies can't carry (space, quote, comma, semicolon, backslash, control
- * characters), and SameSite=None without secure. Returns 0 or -1. */
+ * characters), and SameSite=None without secure on a plain HTTP request. Returns 0 or -1. */
 int ez_res_cookie(ez_res *res, const char *name, const char *value, const ez_cookie_opts *opts);
 
 /* Typed writers, used by ez_res_out() and ez_res_raw() below and by .csp pages. A NULL string
@@ -246,6 +249,15 @@ void ez_unwatch(ez_watch *watch);                 /* safe from inside its own ca
 typedef struct ez_defer ez_defer;
 ez_defer *ez_res_defer(ez_req *req);
 void ez_defer_done(ez_defer *defer, int rc);
+
+/* ---- Logging ----
+ * Writes a line to the server's log (standard error) with the time and the process it came from,
+ * when level is no more detailed than --log-level. */
+enum { EZ_LOG_ERROR = 0, EZ_LOG_WARN, EZ_LOG_INFO, EZ_LOG_DEBUG };
+void ez_log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* Names this process in log lines (the master is "master", workers "w0", "w1", ...), for helper
+ * processes an add-on starts. At most 15 characters are kept. */
+void ez_log_process_name(const char *name);
 
 /* ---- Views (used by .csp pages) ----
  * A view carries what a page hands to its layout: the rendered body, named sections and a few

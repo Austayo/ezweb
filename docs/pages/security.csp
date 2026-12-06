@@ -33,7 +33,7 @@ ez_session_end(req);                           <span class="c">/* deletes it, an
     <tr><td><code>max_lifetime</code></td><td>43200</td><td>Seconds from when it started or was last renewed, however busy it is</td></tr>
     <tr><td><code>max_sessions</code></td><td>1024</td><td>When full, the least recently used session nearby is dropped</td></tr>
     <tr><td><code>data_size</code></td><td>1024</td><td>Bytes for each session's keys and values</td></tr>
-    <tr><td><code>secure</code></td><td>false</td><td>Send the session and CSRF cookies over HTTPS only. Turn it on behind an HTTPS proxy.</td></tr>
+    <tr><td><code>secure</code></td><td>false</td><td>Mark the session and CSRF cookies <code>Secure</code> even in plain HTTP answers. Answers to HTTPS requests always get it, including through a trusted proxy that sends <code>X-Forwarded-Proto: https</code>.</td></tr>
     <tr><td><code>same_site</code></td><td><code>Lax</code></td><td><code>Lax</code> or <code>Strict</code></td></tr>
   </tbody>
 </table>
@@ -98,7 +98,7 @@ ez_session_end(req);                           <span class="c">/* deletes it, an
 </ul>
 
 <h2 id="proxy">Behind a reverse proxy</h2>
-<p>Behind a proxy on the same machine (nginx, Caddy), every request seems to come from 127.0.0.1. Start the server with <code>--trust-proxy</code> and <code>ez_req_client_ip()</code>, rate limits and the access log use the address in the last <code>X-Forwarded-For</code> header instead, for requests that come from a loopback address. The header is ignored from anywhere else, so clients can't forge it.</p>
+<p>Behind a proxy on the same machine (nginx, Caddy), every request seems to come from 127.0.0.1. Start the server with <code>--trust-proxy</code> and <code>ez_req_client_ip()</code>, rate limits and the access log use the address in the last <code>X-Forwarded-For</code> header instead, for requests that come from a loopback address. The header is ignored from anywhere else, so clients can't forge it. In the same way, a proxy's <code>X-Forwarded-Proto: https</code> makes <code>ez_req_is_https()</code> true, so cookies get <code>Secure</code>.</p>
 
 <h2 id="passwords">Passwords</h2>
 <p>The <code>ez_password</code> add-on hashes passwords with Argon2id through libsodium. It is built when libsodium is installed (<code>sudo apt install libsodium-dev</code>); link <code>ez_password</code>.</p>
@@ -120,4 +120,4 @@ ez_session_end(req);                           <span class="c">/* deletes it, an
 <h2 id="crypto">Cryptographic helpers</h2>
 <p><code>&lt;ez/crypto.h&gt;</code> has small building blocks with no library behind them, for signing tokens or checking webhooks: <code>ez_sha1</code>, <code>ez_sha256</code> (also in pieces), <code>ez_hmac_sha256</code>, <code>ez_pbkdf2_sha256</code>, <code>ez_base64_encode</code> and <code>ez_base64_decode</code> (standard or URL-safe), <code>ez_siphash</code>, <code>ez_random</code> (kernel random bytes) and <code>ez_equal_secret</code> (a constant-time comparison). Don't use PBKDF2 for passwords: it is there because Postgres's SCRAM login needs it.</p>
 
-<div class="callout warn"><strong>No HTTPS yet</strong><p>Session cookies and passwords cross the network in the clear until ezweb has TLS. Run it behind an HTTPS reverse proxy (with <code>--trust-proxy</code> and <code>secure</code> sessions), or only on a network you trust.</p></div>
+<div class="callout warn"><strong>Use HTTPS</strong><p>Over plain HTTP, session cookies and passwords cross the network in the clear. Serve the site over <a href="/https">HTTPS</a> unless it stays on a network you trust.</p></div>

@@ -116,7 +116,7 @@ db = ez_db_add(app, ez_pg_driver(), "dbname=shop user=shop", 8);</code></pre>
     <tr><td><code>password</code></td><td><code>$PGPASSWORD</code></td><td>Needed for password, md5 and scram-sha-256 logins</td></tr>
     <tr><td><code>connect_timeout</code></td><td>10</td><td>Seconds</td></tr>
     <tr><td><code>application_name</code></td><td><code>ezweb</code></td><td>Shown in <code>pg_stat_activity</code></td></tr>
-    <tr><td><code>sslmode</code></td><td></td><td>TLS isn't available yet, so <code>disable</code>, <code>allow</code> and <code>prefer</code> all connect without it, and <code>require</code> and <code>verify-*</code> are refused rather than quietly connecting without it.</td></tr>
+    <tr><td><code>sslmode</code></td><td></td><td>The driver doesn't encrypt its connection to the database yet, so <code>disable</code>, <code>allow</code> and <code>prefer</code> all connect without it, and <code>require</code> and <code>verify-*</code> are refused rather than quietly connecting without it.</td></tr>
   </tbody>
 </table>
 <ul>

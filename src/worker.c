@@ -17,6 +17,7 @@
 #include <sys/sendfile.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,12 +32,15 @@
 #define WS_PING_MS       30000 /* ping a WebSocket client that has been quiet this long */
 #define WS_IDLE_MS       75000 /* and give up on it after this long */
 #define WS_CLOSE_WAIT_MS 5000  /* how long to wait for the client's half of a closing handshake */
+#define TLS_STAGE       16384  /* one TLS record's worth of response, copied in to be encrypted */
+#define AGAIN_PASSES    64     /* connections with decrypted input waiting, read per pass */
 
-/* C_HANDLING: a handler is waiting (coroutine mode) or has deferred its response. */
-enum conn_state { C_READING, C_HANDLING, C_WRITING, C_LINGER, C_WS, C_CLOSED };
+/* C_HANDSHAKE: TLS is being set up. C_HANDLING: a handler is waiting (coroutine mode) or has
+ * deferred its response. */
+enum conn_state { C_HANDSHAKE, C_READING, C_HANDLING, C_WRITING, C_LINGER, C_WS, C_CLOSED };
 
 /* What an epoll event belongs to. Every structure used as an epoll tag starts with its kind. */
-enum src_kind { SRC_LISTEN = 1, SRC_SIGNAL, SRC_CONN, SRC_WAITER, SRC_WATCH, SRC_PUBSUB };
+enum src_kind { SRC_LISTEN = 1, SRC_REDIRECT, SRC_SIGNAL, SRC_CONN, SRC_WAITER, SRC_WATCH, SRC_PUBSUB };
 
 /* What a WebSocket callback running in a task's coroutine is for. */
 enum { WS_EV_OPEN = 1, WS_EV_MESSAGE };
@@ -103,6 +107,13 @@ typedef struct conn {
     off_t file_off, file_end;
     task t;
     ez_ws *ws; /* after ez_ws_accept(); the connection is a WebSocket once its 101 has gone */
+    void *tls;          /* the TLS driver's connection, on the HTTPS port */
+    bool redirect;      /* from the --http-port listener: everything redirects to HTTPS */
+    bool tls_want_write; /* a TLS read needs the socket to be writable first */
+    bool again;         /* on the worker's list of connections with decrypted input waiting */
+    struct conn *again_next;
+    char *stage;        /* TLS: response bytes copied in to be encrypted */
+    size_t stage_len, stage_off;
     size_t in_len;
     char in[READ_BUF_SIZE]; /* bytes read but not yet parsed (pipelined requests) */
 } conn;
@@ -110,7 +121,9 @@ typedef struct conn {
 typedef struct worker {
     const ez_config *cfg;
     const ez_app *app;
-    int ep, lfd, sfd;
+    const ez_tls_driver *tls; /* when HTTPS is on */
+    void *tls_ctx;
+    int ep, lfd, rfd, sfd;
     bool accepting;
     uint64_t accept_resume_at;
     bool draining;
@@ -125,10 +138,12 @@ typedef struct worker {
     task *resume_head, *resume_tail;
     struct ez_watch *dead_watches;
     ez_ws *ws_dirty; /* WebSockets with output to flush */
+    conn *again;     /* TLS connections whose decrypted input the socket won't announce */
 } worker;
 
-/* Epoll tags for the listening socket and the signalfd. */
-static int listen_tag = SRC_LISTEN, signal_tag = SRC_SIGNAL, pubsub_tag = SRC_PUBSUB;
+/* Epoll tags for the listening sockets and the signalfd. */
+static int listen_tag = SRC_LISTEN, redirect_tag = SRC_REDIRECT, signal_tag = SRC_SIGNAL,
+           pubsub_tag = SRC_PUBSUB;
 
 /* The worker running in this process, for ez_wait_fd() and ez_watch_fd(). */
 static worker *the_worker;
@@ -139,6 +154,7 @@ bool ez_in_worker(void)
 }
 
 static void process_input(worker *w, conn *c);
+static void on_readable(worker *w, conn *c);
 static void ws_begin(worker *w, conn *c);
 static void ws_unlink_dirty(worker *w, ez_ws *ws);
 
@@ -161,6 +177,8 @@ static void pause_accept(worker *w)
     if (!w->accepting)
         return;
     epoll_ctl(w->ep, EPOLL_CTL_DEL, w->lfd, NULL);
+    if (w->rfd >= 0)
+        epoll_ctl(w->ep, EPOLL_CTL_DEL, w->rfd, NULL);
     w->accepting = false;
 }
 
@@ -172,10 +190,14 @@ static void resume_accept(worker *w)
         return;
     /* EPOLLEXCLUSIVE: a new connection wakes one worker, not all of them. */
     struct epoll_event e = { .events = EPOLLIN | EPOLLEXCLUSIVE, .data.ptr = &listen_tag };
-    if (epoll_ctl(w->ep, EPOLL_CTL_ADD, w->lfd, &e) == 0)
-        w->accepting = true;
-    else
+    if (epoll_ctl(w->ep, EPOLL_CTL_ADD, w->lfd, &e) != 0) {
         ez_log(EZ_LOG_ERROR, "can't watch the listening socket: %s", strerror(errno));
+        return;
+    }
+    struct epoll_event r = { .events = EPOLLIN | EPOLLEXCLUSIVE, .data.ptr = &redirect_tag };
+    if (w->rfd >= 0 && epoll_ctl(w->ep, EPOLL_CTL_ADD, w->rfd, &r) != 0)
+        ez_log(EZ_LOG_ERROR, "can't watch the --http-port socket: %s", strerror(errno));
+    w->accepting = true;
 }
 
 /* ---- Connection lifetime ---- */
@@ -210,6 +232,19 @@ static void conn_close(worker *w, conn *c)
     if (c->registered)
         epoll_ctl(w->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->registered = false;
+    if (c->again) {
+        for (conn **pp = &w->again; *pp; pp = &(*pp)->again_next) {
+            if (*pp == c) {
+                *pp = c->again_next;
+                break;
+            }
+        }
+        c->again = false;
+    }
+    if (c->tls) {
+        w->tls->free(c->tls);
+        c->tls = NULL;
+    }
     close(c->fd);
     c->fd = -1;
     if (c->file_fd >= 0) {
@@ -247,6 +282,7 @@ static void free_dead(worker *w)
         ez_arena_free(&c->arena);
         ez_buf_free(&c->out);
         ez_buf_free(&c->body);
+        free(c->stage);
         free(c);
     }
     while (w->dead_watches) {
@@ -295,7 +331,7 @@ static void format_peer(const struct sockaddr_storage *ss, char *out, size_t n)
     snprintf(out, n, "%s", addr);
 }
 
-static conn *conn_new(worker *w, int fd, const struct sockaddr_storage *ss)
+static conn *conn_new(worker *w, int fd, const struct sockaddr_storage *ss, bool redirect)
 {
     conn *c = malloc(sizeof *c);
     if (!c)
@@ -306,6 +342,15 @@ static conn *conn_new(worker *w, int fd, const struct sockaddr_storage *ss)
     c->t.conn = c;
     c->file_fd = -1;
     c->state = C_READING;
+    c->redirect = redirect;
+    if (!redirect && w->tls) {
+        c->tls = w->tls->accept(w->tls_ctx, fd);
+        if (!c->tls) {
+            free(c);
+            return NULL;
+        }
+        c->state = C_HANDSHAKE;
+    }
     ez_http_parser_init(&c->parser, &w->cfg->limits);
     ez_arena_init(&c->arena, w->cfg->request_memory);
     ez_buf_init(&c->out, OUT_HEAD_MAX);
@@ -315,6 +360,9 @@ static conn *conn_new(worker *w, int fd, const struct sockaddr_storage *ss)
     struct epoll_event e = { .events = EPOLLIN, .data.ptr = c };
     if (epoll_ctl(w->ep, EPOLL_CTL_ADD, fd, &e) != 0) {
         ez_http_parser_free(&c->parser);
+        ez_arena_free(&c->arena);
+        if (c->tls)
+            w->tls->free(c->tls);
         free(c);
         return NULL;
     }
@@ -326,16 +374,19 @@ static conn *conn_new(worker *w, int fd, const struct sockaddr_storage *ss)
     return c;
 }
 
-static void accept_ready(worker *w)
+static void accept_ready(worker *w, bool redirect)
 {
     for (int i = 0; i < 64; i++) {
         if (w->nconns >= w->cfg->max_conns) {
             pause_accept(w);
             return;
         }
+        int lfd = redirect ? w->rfd : w->lfd;
+        if (lfd < 0)
+            return;
         struct sockaddr_storage ss;
         socklen_t sl = sizeof ss;
-        int fd = accept4(w->lfd, (struct sockaddr *)&ss, &sl, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int fd = accept4(lfd, (struct sockaddr *)&ss, &sl, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return;
@@ -352,9 +403,82 @@ static void accept_ready(worker *w)
         }
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        if (!conn_new(w, fd, &ss))
+        if (!conn_new(w, fd, &ss, redirect))
             close(fd);
     }
+}
+
+/* ---- Reading and writing, plain or through TLS ---- */
+
+/* Like read(): a byte count, 0 at the end of input, or -1 with errno (EAGAIN: nothing yet). */
+static ssize_t conn_read(worker *w, conn *c, void *buf, size_t n)
+{
+    if (!c->tls)
+        return read(c->fd, buf, n);
+    c->tls_want_write = false;
+    ssize_t r = w->tls->read(c->tls, buf, n);
+    if (r > 0)
+        return r;
+    switch (r) {
+    case EZ_TLS_WANT_READ: errno = EAGAIN; return -1;
+    case EZ_TLS_WANT_WRITE:
+        c->tls_want_write = true;
+        errno = EAGAIN;
+        return -1;
+    case 0:
+    case EZ_TLS_CLOSED: return 0;
+    default: errno = EIO; return -1;
+    }
+}
+
+/* What to wait for while reading: TLS sometimes has to write first (a key update, say). */
+static uint32_t read_events(const conn *c)
+{
+    return c->tls_want_write ? EPOLLIN | EPOLLOUT : EPOLLIN;
+}
+
+/* TLS keeps decrypted input that epoll can't see. Such connections are read again from the loop. */
+static void queue_again(worker *w, conn *c)
+{
+    if (c->again || !c->tls || !w->tls->pending(c->tls))
+        return;
+    c->again = true;
+    c->again_next = w->again;
+    w->again = c;
+}
+
+/* TLS: copies up to n bytes into the stage, returning how many fit. */
+static size_t stage_fill(conn *c, const char *p, size_t n)
+{
+    size_t room = TLS_STAGE - c->stage_len;
+    if (n > room)
+        n = room;
+    memcpy(c->stage + c->stage_len, p, n);
+    c->stage_len += n;
+    return n;
+}
+
+/* TLS: encrypts and sends what's staged. 1 when it has all gone, 0 when the socket is full, -1 when
+ * the connection is broken. */
+static int stage_drain(worker *w, conn *c)
+{
+    while (c->stage_off < c->stage_len) {
+        ssize_t n = w->tls->write(c->tls, c->stage + c->stage_off, c->stage_len - c->stage_off);
+        if (n > 0) {
+            c->stage_off += (size_t)n;
+            continue;
+        }
+        if (n == EZ_TLS_WANT_WRITE || n == EZ_TLS_WANT_READ)
+            return 0;
+        return -1;
+    }
+    c->stage_off = c->stage_len = 0;
+    return 1;
+}
+
+static bool stage_ready(conn *c)
+{
+    return c->stage || (c->stage = malloc(TLS_STAGE)) != NULL;
 }
 
 /* ---- Writing ---- */
@@ -364,6 +488,8 @@ static void accept_ready(worker *w)
  * the response before the client has read it, which matters most for 413 and 431 errors. */
 static void start_linger(worker *w, conn *c)
 {
+    if (c->tls)
+        w->tls->shutdown(c->tls);
     shutdown(c->fd, SHUT_WR);
     c->in_len = 0;
     c->state = C_LINGER;
@@ -410,11 +536,79 @@ static void response_finished(worker *w, conn *c)
     c->state = C_READING;
     c->deadline = ez_now_ms() + w->cfg->keepalive_timeout_ms;
     set_events(w, c, EPOLLIN);
+    queue_again(w, c);
+}
+
+/* TLS: the same as flush() below, through the stage: headers and body are copied in a record's
+ * worth at a time, and files go by kernel TLS where the driver has it, or are read in. */
+static void flush_tls(worker *w, conn *c)
+{
+    if (!stage_ready(c)) {
+        conn_close(w, c);
+        return;
+    }
+    for (;;) {
+        if (c->stage_len) {
+            int r = stage_drain(w, c);
+            if (r < 0) {
+                conn_close(w, c);
+                return;
+            }
+            if (r == 0)
+                break;
+            c->deadline = ez_now_ms() + w->cfg->write_timeout_ms;
+        }
+        size_t out_left = c->out.len - c->out_off;
+        size_t body_left = c->body_pending ? c->body.len - c->body_off : 0;
+        if (out_left || body_left) {
+            size_t k = stage_fill(c, c->out.data + c->out_off, out_left);
+            c->out_off += k;
+            if (k == out_left && body_left)
+                c->body_off += stage_fill(c, c->body.data + c->body_off, body_left);
+            continue;
+        }
+        if (c->file_fd >= 0 && c->file_off < c->file_end) {
+            off_t rem = c->file_end - c->file_off;
+            if (w->tls->sendfile) {
+                size_t chunk = rem > (off_t)SENDFILE_CHUNK ? (size_t)SENDFILE_CHUNK : (size_t)rem;
+                ssize_t n = w->tls->sendfile(c->tls, c->file_fd, c->file_off, chunk);
+                if (n > 0) {
+                    c->file_off += n;
+                    c->deadline = ez_now_ms() + w->cfg->write_timeout_ms;
+                    continue;
+                }
+                if (n == EZ_TLS_WANT_WRITE)
+                    break;
+                if (n != EZ_TLS_NO_SENDFILE) { /* broken, or the file got shorter */
+                    conn_close(w, c);
+                    return;
+                }
+            }
+            size_t chunk = rem > (off_t)TLS_STAGE ? (size_t)TLS_STAGE : (size_t)rem;
+            ssize_t n = pread(c->file_fd, c->stage, chunk, c->file_off);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                conn_close(w, c);
+                return;
+            }
+            c->stage_len = (size_t)n;
+            c->file_off += n;
+            continue;
+        }
+        response_finished(w, c);
+        return;
+    }
+    set_events(w, c, EPOLLOUT); /* the socket is full: carry on when it drains */
 }
 
 /* Writes as much of the response as the socket takes. */
 static void flush(worker *w, conn *c)
 {
+    if (c->tls) {
+        flush_tls(w, c);
+        return;
+    }
     for (;;) {
         size_t out_left = c->out.len - c->out_off;
         size_t body_left = c->body_pending ? c->body.len - c->body_off : 0;
@@ -633,6 +827,15 @@ static void run_ready(worker *w)
         if (c && c->state == C_WS)
             ws_flush(w, c);
     }
+    for (int i = 0; i < AGAIN_PASSES && w->again; i++) {
+        conn *c = w->again;
+        w->again = c->again_next;
+        c->again = false;
+        if (c->state == C_READING)
+            on_readable(w, c);
+        else if (c->state == C_WS && !c->ws->busy && !c->ws->read_done)
+            ws_read(w, c);
+    }
 }
 
 /* Carries on with a request whose coroutine was waiting. */
@@ -652,6 +855,99 @@ static void resume_task(worker *w, task *t)
     /* else the handler deferred its response: ez_defer_done() sends it */
 }
 
+/* --http-port: an ACME challenge file from --acme-dir, or a redirect to the same URL over HTTPS. */
+static bool acme_token_ok(ez_str t)
+{
+    if (t.len == 0 || t.len > 200)
+        return false;
+    for (size_t i = 0; i < t.len; i++) {
+        char ch = t.ptr[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+              ch == '-' || ch == '_'))
+            return false;
+    }
+    return true;
+}
+
+/* The host part of a Host header, without its port: a name, an IPv4 address or [an IPv6 one]. */
+static bool redirect_host(ez_str h, ez_str *host)
+{
+    size_t end = h.len;
+    if (h.len && h.ptr[0] == '[') {
+        const char *close = memchr(h.ptr, ']', h.len);
+        if (!close)
+            return false;
+        end = (size_t)(close - h.ptr) + 1;
+        for (size_t i = 1; i + 1 < end; i++) {
+            char ch = h.ptr[i];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
+                  ch == ':' || ch == '.'))
+                return false;
+        }
+    } else {
+        const char *colon = memchr(h.ptr, ':', h.len);
+        if (colon)
+            end = (size_t)(colon - h.ptr);
+        for (size_t i = 0; i < end; i++) {
+            char ch = h.ptr[i];
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                  ch == '-' || ch == '.'))
+                return false;
+        }
+    }
+    if (end < 1 || end > 255 || (end < h.len && h.ptr[end] != ':'))
+        return false;
+    *host = (ez_str){ h.ptr, end };
+    return true;
+}
+
+static void answer_redirect(worker *w, conn *c)
+{
+    task *t = &c->t;
+    ez_req *req = &t->req;
+    ez_res *res = &t->res;
+    bool get = req->method == EZ_GET || req->method == EZ_HEAD;
+    if (w->app->acme_fd >= 0 && get && req->nseg == 3 && ez_str_eq(req->seg[0], ".well-known") &&
+        ez_str_eq(req->seg[1], "acme-challenge")) {
+        char rel[256];
+        struct stat st;
+        int fd = -1;
+        if (acme_token_ok(req->seg[2])) {
+            snprintf(rel, sizeof rel, ".well-known/acme-challenge/%.*s", (int)req->seg[2].len,
+                     req->seg[2].ptr);
+            fd = ez_open_beneath(w->app->acme_fd, rel);
+        }
+        if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+            close(fd);
+            fd = -1;
+        }
+        if (fd < 0) {
+            ez_res_reset_for_error(res, 404);
+            return;
+        }
+        ez_res_file(res, fd, st.st_size);
+        return;
+    }
+    ez_str h, host;
+    if (!ez_req_header(req, "Host", &h) || !redirect_host(h, &host)) {
+        ez_res_reset_for_error(res, 400);
+        t->force_close = true;
+        return;
+    }
+    const char *port = w->cfg->port;
+    bool default_port = strcmp(port, "443") == 0;
+    size_t n = 8 + host.len + 1 + strlen(port) + req->target.len + 1;
+    char *loc = ez_req_alloc(req, n);
+    if (!loc) {
+        ez_res_reset_for_error(res, 500);
+        return;
+    }
+    snprintf(loc, n, "https://%.*s%s%s%.*s", (int)host.len, host.ptr, default_port ? "" : ":",
+             default_port ? "" : port, (int)req->target.len, req->target.ptr);
+    if (ez_res_redirect(res, get ? 301 : 308, loc) != 0)
+        ez_res_reset_for_error(res, 400);
+}
+
 static void handle_request(worker *w, conn *c)
 {
     task *t = &c->t;
@@ -660,6 +956,7 @@ static void handle_request(worker *w, conn *c)
     req->arena = &c->arena;
     req->peer = c->peer;
     req->trust_proxy = w->cfg->trust_proxy;
+    req->https = c->tls != NULL;
     ez_res_init(&t->res, &c->body, &c->arena);
     t->t0 = ez_now_us();
     t->force_close = false;
@@ -679,6 +976,12 @@ static void handle_request(worker *w, conn *c)
         complete_request(w, c, false);
         return;
     }
+    if (c->redirect) {
+        answer_redirect(w, c);
+        complete_request(w, c, false);
+        return;
+    }
+    t->res.https = ez_req_is_https(req);
 
     /* Routing picks the handler; middleware and the handler then run in ez_pipeline_run. */
     t->p = (ez_pipeline){ .app = w->app, .req = req, .res = &t->res, .allow = t->allow,
@@ -727,8 +1030,14 @@ static void process_input(worker *w, conn *c)
             if (c->parser.expect_continue) {
                 static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
                 c->parser.expect_continue = false;
-                ssize_t n = send(c->fd, cont, sizeof cont - 1, MSG_NOSIGNAL);
-                (void)n; /* best effort: the client sends the body anyway after a short wait */
+                /* Best effort: the client sends the body anyway after a short wait. Through TLS,
+                 * what doesn't go now stays staged and goes ahead of the response. */
+                if (!c->tls) {
+                    ssize_t n = send(c->fd, cont, sizeof cont - 1, MSG_NOSIGNAL);
+                    (void)n;
+                } else if (stage_ready(c) && stage_fill(c, cont, sizeof cont - 1) == sizeof cont - 1) {
+                    (void)stage_drain(w, c);
+                }
             }
             if (used == 0)
                 return;
@@ -749,14 +1058,14 @@ static void process_input(worker *w, conn *c)
     }
 }
 
-static void on_readable(worker *w, conn *c)
+static void read_input(worker *w, conn *c)
 {
     for (int i = 0; i < 8 && c->state == C_READING; i++) {
         if (c->in_len == sizeof c->in) {
             process_input(w, c);
             continue;
         }
-        ssize_t n = read(c->fd, c->in + c->in_len, sizeof c->in - c->in_len);
+        ssize_t n = conn_read(w, c, c->in + c->in_len, sizeof c->in - c->in_len);
         if (n > 0) {
             c->in_len += (size_t)n;
             process_input(w, c);
@@ -770,7 +1079,60 @@ static void on_readable(worker *w, conn *c)
             continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK)
             conn_close(w, c);
+        else if (c->tls)
+            set_events(w, c, read_events(c));
         return;
+    }
+}
+
+static void on_readable(worker *w, conn *c)
+{
+    read_input(w, c);
+    if (c->state == C_READING)
+        queue_again(w, c);
+}
+
+/* ---- TLS handshakes ---- */
+
+/* A plain HTTP request on the HTTPS port: say so in plain HTTP, then close. */
+static void not_tls(worker *w, conn *c)
+{
+    static const char text[] = "This port speaks HTTPS: use an https:// address.\n";
+    char msg[256];
+    int n = snprintf(msg, sizeof msg,
+                     "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     sizeof text - 1, text);
+    w->tls->free(c->tls);
+    c->tls = NULL;
+    if (n > 0 && (size_t)n < sizeof msg) {
+        ssize_t sent = send(c->fd, msg, (size_t)n, MSG_NOSIGNAL);
+        (void)sent;
+    }
+    if (w->cfg->access_log)
+        ez_log(EZ_LOG_INFO, "%s \"-\" 400 plain HTTP on the HTTPS port", c->peer);
+    start_linger(w, c);
+}
+
+static void handshake_step(worker *w, conn *c)
+{
+    int r = w->tls->handshake(c->tls);
+    switch (r) {
+    case 0:
+        if (ez_log_level >= EZ_LOG_DEBUG && w->tls->describe) {
+            char d[128] = "";
+            w->tls->describe(c->tls, d, sizeof d);
+            ez_log(EZ_LOG_DEBUG, "%s: %s", c->peer, d);
+        }
+        c->state = C_READING;
+        c->deadline = ez_now_ms() + w->cfg->header_timeout_ms;
+        set_events(w, c, EPOLLIN);
+        on_readable(w, c); /* the request may have come with the handshake */
+        break;
+    case EZ_TLS_WANT_READ: set_events(w, c, EPOLLIN); break;
+    case EZ_TLS_WANT_WRITE: set_events(w, c, EPOLLOUT); break;
+    case EZ_TLS_NOT_TLS: not_tls(w, c); break;
+    default: conn_close(w, c); break; /* the driver logs why, at debug level */
     }
 }
 
@@ -783,6 +1145,10 @@ static void conn_event(worker *w, conn *c, uint32_t events)
         return;
     }
     switch (c->state) {
+    case C_HANDSHAKE:
+        if (events & (EPOLLIN | EPOLLOUT | EPOLLHUP))
+            handshake_step(w, c);
+        break;
     case C_WRITING:
         if (events & (EPOLLOUT | EPOLLHUP)) {
             flush(w, c);
@@ -792,7 +1158,7 @@ static void conn_event(worker *w, conn *c, uint32_t events)
         }
         break;
     case C_READING:
-        if (events & (EPOLLIN | EPOLLHUP))
+        if (events & (EPOLLIN | EPOLLHUP | EPOLLOUT))
             on_readable(w, c);
         break;
     case C_LINGER:
@@ -802,7 +1168,8 @@ static void conn_event(worker *w, conn *c, uint32_t events)
     case C_WS:
         if (events & EPOLLOUT)
             ws_flush(w, c);
-        if (c->state == C_WS && (events & (EPOLLIN | EPOLLHUP)) && !c->ws->busy)
+        if (c->state == C_WS && !c->ws->busy &&
+            ((events & (EPOLLIN | EPOLLHUP)) || ((events & EPOLLOUT) && c->tls_want_write)))
             ws_read(w, c);
         break;
     case C_HANDLING:
@@ -857,7 +1224,7 @@ static void ws_update(worker *w, conn *c)
     if (c->state != C_WS)
         return;
     ez_ws *ws = c->ws;
-    bool pending = ws->out_off < ws->out.len;
+    bool pending = ws->out_off < ws->out.len || c->stage_len > 0;
     if (ws->close_sent && ws->read_done && !pending) {
         conn_close(w, c);
         return;
@@ -865,17 +1232,40 @@ static void ws_update(worker *w, conn *c)
     uint64_t now = ez_now_ms();
     if (ws->close_sent && !ws->read_done && c->deadline > now + WS_CLOSE_WAIT_MS)
         c->deadline = now + WS_CLOSE_WAIT_MS;
-    uint32_t ev = (!ws->busy && !ws->read_done ? EPOLLIN : 0u) | (pending ? EPOLLOUT : 0u);
+    bool reading = !ws->busy && !ws->read_done;
+    uint32_t ev = (reading ? read_events(c) : 0u) | (pending ? EPOLLOUT : 0u);
     if (ev == 0)
         unregister_conn(w, c);
     else
         set_events(w, c, ev);
+    if (reading)
+        queue_again(w, c);
 }
 
 static void ws_flush(worker *w, conn *c)
 {
     ez_ws *ws = c->ws;
-    while (ws->out_off < ws->out.len) {
+    if (c->tls) {
+        if (!stage_ready(c)) {
+            conn_close(w, c);
+            return;
+        }
+        for (;;) {
+            if (c->stage_len) {
+                int r = stage_drain(w, c);
+                if (r < 0) {
+                    conn_close(w, c);
+                    return;
+                }
+                if (r == 0)
+                    break;
+            }
+            if (ws->out_off == ws->out.len)
+                break;
+            ws->out_off += stage_fill(c, ws->out.data + ws->out_off, ws->out.len - ws->out_off);
+        }
+    }
+    while (!c->tls && ws->out_off < ws->out.len) {
         ssize_t n = write(c->fd, ws->out.data + ws->out_off, ws->out.len - ws->out_off);
         if (n < 0) {
             if (errno == EINTR)
@@ -963,7 +1353,7 @@ static void ws_read(worker *w, conn *c)
     for (int i = 0; i < 8 && c->state == C_WS && !c->ws->busy && !c->ws->read_done; i++) {
         if (c->in_len == sizeof c->in)
             break; /* can't happen: frames are consumed as they arrive */
-        ssize_t n = read(c->fd, c->in + c->in_len, sizeof c->in - c->in_len);
+        ssize_t n = conn_read(w, c, c->in + c->in_len, sizeof c->in - c->in_len);
         if (n > 0) {
             uint64_t now = ez_now_ms();
             c->in_len += (size_t)n;
@@ -980,8 +1370,11 @@ static void ws_read(worker *w, conn *c)
             continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK)
             conn_close(w, c);
+        else
+            ws_update(w, c);
         return;
     }
+    ws_update(w, c);
 }
 
 /* The 101 has gone: from here on the connection speaks WebSocket. */
@@ -1047,6 +1440,8 @@ static void check_waiters(worker *w, uint64_t now)
 /* How long epoll_wait may sleep before the next waiter's deadline or the next tick. */
 static int wait_timeout(const worker *w, uint64_t now, uint64_t next_tick)
 {
+    if (w->again)
+        return 0;
     uint64_t until = next_tick;
     for (const waiter *wt = w->waiters; wt; wt = wt->next)
         if (wt->deadline && wt->deadline < until)
@@ -1175,9 +1570,13 @@ static void begin_drain(worker *w)
     w->draining = true;
     w->drain_deadline = ez_now_ms() + w->cfg->drain_timeout_ms;
     pause_accept(w);
-    /* Our copy only: the master and the other workers keep the socket open. */
+    /* Our copies only: the master and the other workers keep the sockets open. */
     close(w->lfd);
     w->lfd = -1;
+    if (w->rfd >= 0) {
+        close(w->rfd);
+        w->rfd = -1;
+    }
     ez_log(EZ_LOG_INFO, "draining %zu connection(s)", w->nconns);
 
     /* Close keep-alive connections that are between requests, after picking up anything already
@@ -1206,13 +1605,18 @@ static void handle_signals(worker *w)
     }
 }
 
-int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsigned idx)
+int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, int redirect_fd, unsigned idx)
 {
     worker w;
     memset(&w, 0, sizeof w);
     w.cfg = cfg;
     w.app = app;
     w.lfd = listen_fd;
+    w.rfd = redirect_fd;
+    if (cfg->https) {
+        w.tls = app->tls;
+        w.tls_ctx = app->tls_ctx;
+    }
     snprintf(ez_log_who, sizeof ez_log_who, "w%u", idx);
     the_worker = &w;
 
@@ -1259,7 +1663,8 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsign
         for (int i = 0; i < n; i++) {
             void *tag = events[i].data.ptr;
             switch (*(const int *)tag) {
-            case SRC_LISTEN: accept_ready(&w); break;
+            case SRC_LISTEN: accept_ready(&w, false); break;
+            case SRC_REDIRECT: accept_ready(&w, true); break;
             case SRC_SIGNAL: handle_signals(&w); break;
             case SRC_PUBSUB: ez_pubsub_poll(); break;
             case SRC_CONN: conn_event(&w, (conn *)tag, events[i].events); break;

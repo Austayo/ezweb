@@ -204,7 +204,7 @@ int ez_res_cookie(ez_res *res, const char *name, const char *value, const ez_coo
             same_site = "Lax";
         else if (ez_str_ieq_cstr(ss, "strict"))
             same_site = "Strict";
-        else if (ez_str_ieq_cstr(ss, "none") && opts->secure)
+        else if (ez_str_ieq_cstr(ss, "none") && (opts->secure || res->https))
             same_site = "None";
         else
             return -1;
@@ -217,7 +217,7 @@ int ez_res_cookie(ez_res *res, const char *name, const char *value, const ez_coo
         rc |= ez_buf_printf(&b, "; Domain=%s", opts->domain);
     if (opts->max_age != 0)
         rc |= ez_buf_printf(&b, "; Max-Age=%ld", opts->max_age < 0 ? 0L : opts->max_age);
-    if (opts->secure)
+    if (opts->secure || res->https)
         rc |= ez_buf_puts(&b, "; Secure");
     if (!opts->allow_script)
         rc |= ez_buf_puts(&b, "; HttpOnly");

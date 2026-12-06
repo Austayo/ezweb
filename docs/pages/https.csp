@@ -1,0 +1,117 @@
+@page "/https"
+@layout layout
+<p>ezweb serves HTTPS itself, through OpenSSL, and the private key never enters a worker: a small process of its own holds it and signs handshakes for them. HTTPS is an add-on, <code>ez_tls</code>, built when OpenSSL's headers are installed (<code>sudo apt install libssl-dev</code>).</p>
+<pre><code><span class="k">#include</span> &lt;ez/tls.h&gt;
+
+<span class="k">static int</span> setup(ez_app *app)
+{
+    <span class="k">if</span> (ez_tls(app, NULL) != 0)      <span class="c">/* HTTPS when started with a certificate */</span>
+        <span class="k">return</span> -1;
+    ...
+}</code></pre>
+<span class="file">CMakeLists.txt</span>
+<pre><code>target_link_libraries(myapp PRIVATE ez_tls)</code></pre>
+<pre><code>sudo ./myapp --port 443 --http-port 80 --user myapp \
+    --tls-cert /etc/letsencrypt/live/example.com/fullchain.pem \
+    --tls-key /etc/letsencrypt/live/example.com/privkey.pem</code></pre>
+<p>Started without <code>--tls-cert</code> and <code>--tls-key</code>, the same program serves plain HTTP, so it runs on a development machine with no certificate.</p>
+
+<h2 id="local">Trying it locally</h2>
+<p>A self-signed certificate for <code>localhost</code>, good for 30 days:</p>
+<pre><code>openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
+    -keyout key.pem -out cert.pem -subj /CN=localhost -addext subjectAltName=DNS:localhost
+./myapp --port 8443 --tls-cert cert.pem --tls-key key.pem</code></pre>
+<p>Browsers warn about a certificate they don't trust; <code>curl --cacert cert.pem https://localhost:8443/</code> checks it properly. At startup the log says what was loaded and how:</p>
+<pre><code>master info  HTTPS: certificate for localhost, ECDSA P-256, valid until 2027-01-05; the key is in process 12847
+master info  HTTPS: AES-GCM first (this processor has AES instructions); kernel TLS off (load the tls module: modprobe tls)
+master info  listening on 0.0.0.0 port 8443 for HTTPS</code></pre>
+<p>A plain <code>http://</code> request to the HTTPS port gets a short page saying to use <code>https://</code>, rather than a garbled reply.</p>
+
+<h2 id="key">The key's own process</h2>
+<p>A bug in a worker, or in OpenSSL's handshake code running there, could otherwise let an attacker read the private key out of the worker's memory, and impersonate the site with it long after the bug is fixed. So the key lives somewhere else.</p>
+<ul>
+  <li>Before anything else, the master starts the <em>key process</em>. It reads the certificate and key files (as root, if the server was started as root), checks that they belong together, and sends the master the certificates only. If the key is in the same file as the certificates, it still isn't passed on.</li>
+  <li>Each worker gets a socket of its own to the key process. During a handshake the worker hashes what has to be signed and sends the hash; the key process signs it and sends back the signature. That is all it does.</li>
+  <li>It is locked down harder than a worker. Started as root with <code>--user</code>, it switches to that account keeping one capability, reading files only root may read, so it can read the key again when it's renewed (in a container that capability may not be there to keep: see <a href="#containers">below</a>). It can't be debugged or have its memory read, even by its own user. Landlock lets it read only the folders holding the certificate and key, and its seccomp filter allows only the fifty or so system calls it uses: it can't open a file for writing, make a network connection or run a program.</li>
+  <li>If it dies, the server stops with exit status 1, since no new connection could be set up. Under systemd with <code>Restart=on-failure</code> it comes straight back.</li>
+</ul>
+<p>An attacker in control of a worker can still ask for signatures for as long as they keep that control. What they can't do is take the key away. The test suite checks this by scanning the memory of every worker and of the master for the key.</p>
+
+<h2 id="ciphers">Protocols and ciphers</h2>
+<ul>
+  <li>TLS 1.3 and TLS 1.2; anything older is refused.</li>
+  <li>Only AES-GCM and ChaCha20-Poly1305, always with forward secrecy. Key exchange uses OpenSSL's defaults; from OpenSSL 3.5 (Debian 13) these put X25519MLKEM768, which adds post-quantum ML-KEM to X25519, first for TLS 1.3 clients that offer it.</li>
+  <li>The server chooses the cipher. On a processor with AES instructions (any recent x86-64, and most 64-bit Arm chips) AES-GCM comes first. On one without, such as the Raspberry Pi 4, ChaCha20-Poly1305 comes first, because it runs several times faster there. Clients that put ChaCha20 first themselves, like phones without AES instructions, get it either way.</li>
+  <li>Certificates with RSA keys of 2048 bits or more, or ECDSA keys on P-256, P-384 or P-521. ECDSA P-256 handshakes cost the server much less than RSA.</li>
+  <li>Renegotiation, compression and TLS 1.3 early data (which can be replayed) are off. ALPN offers HTTP/1.1; a client that asks only for HTTP/2 carries on without ALPN, over HTTP/1.1.</li>
+</ul>
+<p>The second argument to <code>ez_tls()</code> may be <code>NULL</code>, or point to these options:</p>
+<table>
+  <thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>cert</code>, <code>key</code></td><td><code>NULL</code></td><td>The certificate chain and its key, used when <code>--tls-cert</code> and <code>--tls-key</code> aren't given. The strings must stay valid while the server runs.</td></tr>
+    <tr><td><code>tls13_only</code></td><td>false</td><td>Refuse TLS 1.2.</td></tr>
+    <tr><td><code>order</code></td><td><code>EZ_TLS_ORDER_AUTO</code></td><td><code>EZ_TLS_ORDER_AES</code> or <code>EZ_TLS_ORDER_CHACHA</code> to choose the server's preference yourself instead of from the processor.</td></tr>
+    <tr><td><code>hsts_max_age</code></td><td>0</td><td>When above 0, HTTPS answers carry <code>Strict-Transport-Security</code> with this <code>max-age</code>, in seconds (see <a href="#hsts">below</a>).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="tickets">Session tickets</h2>
+<p>A browser that comes back within a few hours resumes its session with a ticket from last time, which skips the signature and most of the handshake.</p>
+<ul>
+  <li>Every worker shares the ticket keys, in memory the master keeps, so a ticket works whichever worker the connection lands on.</li>
+  <li>A new key is made every 6 hours. Tickets are good for 12 hours, and the three latest keys are kept so they can be checked for that long. Ticket keys never touch the disk; a restart (not a reload) starts with new ones.</li>
+  <li>The server keeps no session cache: tickets only. A ticket that doesn't decrypt or check out just means a full handshake.</li>
+</ul>
+
+<h2 id="redirect">Redirecting HTTP to HTTPS</h2>
+<p><code>--http-port 80</code> opens a second port that answers every request with a redirect to the same address over HTTPS: 301 for GET and HEAD, and 308, which keeps the method and body, for the rest. The host comes from the request's <code>Host</code> header, after checking that it is a valid name or address; the port is the HTTPS port, left out when it's 443. No app code runs for these requests.</p>
+<p><code>--acme-dir DIR</code> also serves ACME HTTP-01 challenge files on that port, from <code>DIR/.well-known/acme-challenge/</code>. That is how Let's Encrypt checks that you control the domain. Only names made of letters, digits, <code>-</code> and <code>_</code> are served, from that one folder.</p>
+
+<h2 id="certbot">Certificates from Let's Encrypt</h2>
+<p>certbot's webroot method works with the server running, so renewals need no downtime. The very first time there is no certificate yet, and the server needs one before it will listen for HTTPS, so start it with a stand-in:</p>
+<pre><code><span class="c"># 1. a stand-in certificate, for a few days</span>
+sudo mkdir -p /etc/myapp /var/lib/myapp/acme
+sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 \
+    -keyout /etc/myapp/standin.key -out /etc/myapp/standin.pem -subj /CN=example.com
+
+<span class="c"># 2. start the service with --http-port 80 --acme-dir /var/lib/myapp/acme</span>
+<span class="c">#    --tls-cert /etc/myapp/standin.pem --tls-key /etc/myapp/standin.key</span>
+
+<span class="c"># 3. the real certificate; certbot remembers how, for renewals</span>
+sudo certbot certonly --webroot -w /var/lib/myapp/acme -d example.com \
+    --deploy-hook "systemctl reload myapp"
+
+<span class="c"># 4. point --tls-cert and --tls-key at /etc/letsencrypt/live/example.com/</span>
+sudo systemctl daemon-reload
+sudo systemctl restart myapp</code></pre>
+<p>From then on certbot's timer renews the certificate when it is due and its deploy hook reloads the server. A full service file is on <a href="/deploy#https">Deployment</a>.</p>
+
+<h2 id="reload">Renewing and reloading</h2>
+<p><code>SIGHUP</code> (<code>systemctl reload</code>) makes the key process read the certificate and key again, then replaces the workers as in any <a href="/lifecycle#signals">rolling restart</a>: connections already open finish on the old workers, and new ones get the new certificate. If the new files are broken or don't belong together, the server keeps the certificate it has and logs why, so a bad renewal can't take the site down.</p>
+<p>The files are read again from the paths given at startup, through the links certbot keeps up to date in <code>live/</code>. Moving to different paths needs a restart.</p>
+<p>The master checks the certificate's expiry every hour, and logs a warning every day from 14 days before it runs out, in case renewals have stopped working.</p>
+<h3 id="containers">In a container</h3>
+<p>Docker leaves <code>CAP_DAC_READ_SEARCH</code> out of a container's default capabilities, so a server started there as root with <code>--user</code> has no such capability for the key process to keep. It still starts: the key process runs as that account with no capabilities at all, and the log says so. A reload then reads the files as that account, and if it can't, it keeps the certificate it has and the log names the file. Either start the container with <code>--cap-add DAC_READ_SEARCH</code>, or make the certificate, the key and the folders they're in readable by the account.</p>
+
+<h2 id="hsts">Strict-Transport-Security</h2>
+<p>Once a browser has seen <code>Strict-Transport-Security</code> from a site, it uses only HTTPS for that site until the <code>max-age</code> runs out, even when someone types <code>http://</code> or follows an old link. Turn it on with <code>hsts_max_age</code> once HTTPS works: start with a few minutes (300), then use a year (31536000) when you're sure. It is sent only on HTTPS answers.</p>
+
+<h2 id="cookies">Cookies</h2>
+<p>Every cookie set in an answer to an HTTPS request gets <code>Secure</code>, so the browser never sends it over plain HTTP. That includes the session and CSRF cookies. <code>ez_req_is_https(req)</code> says whether a request came over HTTPS: directly, or through a trusted proxy (<code>--trust-proxy</code>, from a loopback address) that sent <code>X-Forwarded-Proto: https</code>.</p>
+
+<h2 id="ktls">Kernel TLS</h2>
+<p>When the kernel's <code>tls</code> module is loaded, OpenSSL hands the encryption to the kernel once the handshake is done. Static files are then sent straight from the page cache with <code>sendfile</code>, encrypted by the kernel on the way, as they are without HTTPS, instead of being read into the worker and encrypted there.</p>
+<pre><code>sudo modprobe tls                                  <span class="c"># now</span>
+echo tls | sudo tee /etc/modules-load.d/tls.conf   <span class="c"># and at every boot</span></code></pre>
+<p>The startup log says whether it's available, and at <code>--log-level debug</code> each connection's line ends with <code>kernel TLS</code> when it is in use. The kernel handles AES-GCM and ChaCha20-Poly1305 for TLS 1.2 and 1.3. Without the module everything works the same, with a little more work in the worker for big files.</p>
+
+<h2 id="proxy">Behind a proxy instead</h2>
+<p>A reverse proxy such as Caddy or nginx can still handle HTTPS in front of ezweb. Start ezweb with <code>--bind 127.0.0.1 --trust-proxy</code>, and have the proxy send <code>X-Forwarded-Proto</code> so that cookies get <code>Secure</code> (see <a href="/security#proxy">Security</a>).</p>
+
+<h2 id="limits">Not supported yet</h2>
+<ul>
+  <li>One certificate per server: no choosing between certificates by the name the browser asks for (SNI). One certificate can cover several names.</li>
+  <li>Client certificates, OCSP stapling and HTTP/2.</li>
+</ul>
+<p>The core of ezweb knows nothing about OpenSSL. The add-on implements the interface in <code>&lt;ez/tls_driver.h&gt;</code>, which a driver for another TLS library could implement too.</p>

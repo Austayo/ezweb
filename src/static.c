@@ -79,7 +79,7 @@ const char *ez_mime_type(const char *path)
     return "application/octet-stream";
 }
 
-static int open_beneath(int dirfd, const char *rel)
+int ez_open_beneath(int dirfd, const char *rel)
 {
     /* O_NONBLOCK so a FIFO in the directory can't block the worker. */
     struct open_how how = {
@@ -147,7 +147,7 @@ static int static_handler(ez_req *req, ez_res *res, void *ctx)
         memcpy(rel + n, index_name, sizeof index_name);
     }
 
-    int fd = open_beneath(m->dirfd, rel);
+    int fd = ez_open_beneath(m->dirfd, rel);
     if (fd < 0)
         return not_found(res);
     struct stat st;

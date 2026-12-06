@@ -14,6 +14,7 @@
   <tbody>
     <tr><td><code>libsqlite3-dev</code></td><td>The SQLite add-on and <code>ez_sqlc</code> (see <a href="/databases">Databases</a>)</td></tr>
     <tr><td><code>libsodium-dev</code></td><td>The password hashing add-on (see <a href="/security#passwords">Security</a>)</td></tr>
+    <tr><td><code>libssl-dev</code></td><td>The HTTPS add-on, with OpenSSL 3 (see <a href="/https">HTTPS</a>)</td></tr>
     <tr><td><code>pkg-config libllhttp-dev</code></td><td>The parser comparison fuzzer and the benchmark (see <a href="/testing#fuzz">Testing</a>)</td></tr>
   </tbody>
 </table>

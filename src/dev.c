@@ -507,13 +507,25 @@ int ez_dev_reload_pages(void)
     return ez_ws_publish(DEV_TOPIC, "reload", 6, true);
 }
 
-void ez_dev_exec(const ez_dev_watch *w, char **argv, int listen_fd)
+static bool keep_open(int fd, int *saved)
 {
-    char num[16];
-    snprintf(num, sizeof num, "%d", listen_fd);
-    int flags = fcntl(listen_fd, F_GETFD);
-    if (flags < 0 || fcntl(listen_fd, F_SETFD, flags & ~FD_CLOEXEC) != 0 || setenv("EZ_LISTEN_FD", num, 1) != 0) {
+    *saved = fcntl(fd, F_GETFD);
+    return *saved >= 0 && fcntl(fd, F_SETFD, *saved & ~FD_CLOEXEC) == 0;
+}
+
+void ez_dev_exec(const ez_dev_watch *w, char **argv, int listen_fd, int redirect_fd)
+{
+    char num[32];
+    if (redirect_fd >= 0)
+        snprintf(num, sizeof num, "%d,%d", listen_fd, redirect_fd);
+    else
+        snprintf(num, sizeof num, "%d", listen_fd);
+    int flags = -1, rflags = -1;
+    if (!keep_open(listen_fd, &flags) || (redirect_fd >= 0 && !keep_open(redirect_fd, &rflags)) ||
+        setenv("EZ_LISTEN_FD", num, 1) != 0) {
         ez_log(EZ_LOG_ERROR, "--dev: can't hand over the listening socket: %s", strerror(errno));
+        if (flags >= 0)
+            fcntl(listen_fd, F_SETFD, flags);
         return;
     }
     ez_log(EZ_LOG_INFO, "--dev: restarting with the new build");
@@ -521,27 +533,46 @@ void ez_dev_exec(const ez_dev_watch *w, char **argv, int listen_fd)
     int e = errno;
     unsetenv("EZ_LISTEN_FD");
     fcntl(listen_fd, F_SETFD, flags);
+    if (redirect_fd >= 0)
+        fcntl(redirect_fd, F_SETFD, rflags);
     ez_log(EZ_LOG_ERROR, "--dev: can't run %s: %s", w->exe_path, strerror(e));
 }
 
-int ez_dev_inherited_listener(void)
+/* One number from EZ_LISTEN_FD, which must be a listening socket. */
+static int listening_fd(const char *s, const char **rest)
 {
+    char *end;
+    errno = 0;
+    long fd = strtol(s, &end, 10);
+    *rest = end;
+    int listening = 0;
+    socklen_t len = sizeof listening;
+    if (errno || end == s || fd < 3 || fd > INT_MAX ||
+        getsockopt((int)fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0 || !listening)
+        return -1;
+    return (int)fd;
+}
+
+int ez_dev_inherited_listener(int *redirect_fd)
+{
+    *redirect_fd = -1;
     const char *s = getenv("EZ_LISTEN_FD");
     if (!s)
         return -1;
-    char copy[16];
+    char copy[32];
     snprintf(copy, sizeof copy, "%s", s);
     unsetenv("EZ_LISTEN_FD"); /* not for whatever the app starts */
-    char *end;
-    errno = 0;
-    long fd = strtol(copy, &end, 10);
-    int listening = 0;
-    socklen_t len = sizeof listening;
-    if (errno || end == copy || *end || fd < 3 || fd > INT_MAX ||
-        getsockopt((int)fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0 || !listening) {
+    const char *rest;
+    int fd = listening_fd(copy, &rest), rfd = -1;
+    if (fd >= 0 && *rest == ',')
+        rfd = listening_fd(rest + 1, &rest);
+    if (fd < 0 || *rest || (strchr(copy, ',') && rfd < 0)) {
         ez_log(EZ_LOG_WARN, "--dev: ignoring EZ_LISTEN_FD=%s: not a listening socket", copy);
         return -1;
     }
-    fcntl((int)fd, F_SETFD, FD_CLOEXEC);
-    return (int)fd;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (rfd >= 0)
+        fcntl(rfd, F_SETFD, FD_CLOEXEC);
+    *redirect_fd = rfd;
+    return fd;
 }
