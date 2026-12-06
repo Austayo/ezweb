@@ -63,7 +63,7 @@
     <tr><td>Antiforgery tokens, rate limiting</td><td><code>ez_csrf</code>, <code>ez_rate_new</code></td></tr>
     <tr><td>Identity's password hasher</td><td>The <code>ez_password</code> add-on (Argon2id)</td></tr>
     <tr><td>SignalR</td><td><a href="/websockets">WebSockets</a> with topics that reach every worker</td></tr>
-    <tr><td>HTTPS in Kestrel</td><td>Not yet (see <a href="/roadmap">Roadmap</a>)</td></tr>
+    <tr><td>HTTPS in Kestrel, <code>UseHttpsRedirection</code>, <code>UseHsts</code></td><td><a href="/https">The <code>ez_tls</code> add-on</a>: OpenSSL, with the private key in a process of its own, <code>--http-port</code> and <code>hsts_max_age</code></td></tr>
   </tbody>
 </table>
 
@@ -77,7 +77,7 @@
 </ul>
 
 <h2 id="not-yet">Not in ezweb yet</h2>
-<p>HTTPS and WebAssembly extensions are planned; see <a href="/roadmap">Roadmap</a>. Until HTTPS exists, run ezweb only on a trusted network, or behind an HTTPS reverse proxy on the same machine.</p>
+<p>WebAssembly extensions and a reverse proxy are planned, and HTTP/2 isn't supported; see <a href="/roadmap">Roadmap</a>.</p>
 
 <h2 id="contents">In this section</h2>
 <ul class="cards">

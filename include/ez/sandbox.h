@@ -46,6 +46,13 @@ int ez_sandbox(ez_app *app);
  * ez_sandbox(). Returns 0, or -1 if the path can't be opened or there are already 32 of them. */
 int ez_sandbox_allow(ez_app *app, const char *path, int access);
 
+/* For add-ons that run a helper process (the TLS add-on's key process): locks the calling process
+ * down much further than a worker. Afterwards it can read and write descriptors it already has,
+ * poll, use memory, time and random numbers, and exit; it can open files only for reading, and
+ * (with Landlock) only under read_paths, a NULL-terminated list that may be empty. Everything else
+ * is refused. It can't gain privileges, and isn't dumpable. Returns 0, or -1 after logging why. */
+int ez_sandbox_helper(const char *const *read_paths);
+
 #ifdef __cplusplus
 }
 #endif

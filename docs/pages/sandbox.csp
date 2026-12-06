@@ -39,6 +39,9 @@
   <li>Other processes of the same user can't attach a debugger to a worker or read its memory, because it isn't "dumpable". That also means workers leave no core dumps.</li>
 </ul>
 
+<h2 id="helpers">Helper processes</h2>
+<p>An add-on that starts a process of its own can lock it down harder than a worker with <code>ez_sandbox_helper(paths)</code>: Landlock allows reading only the given paths, writing nowhere, and a seccomp filter allows only an explicit list of about fifty system calls (reading, writing and polling descriptors it already has, memory, time, signals), refusing everything else. It can't open a file for writing, create a socket or start a program. It can't be debugged or have its memory read, and can't gain privileges. The <a href="/https#key">HTTPS key process</a> is the first such helper. Unlike the workers' sandbox, it is always on: <code>--no-sandbox</code> doesn't change it.</p>
+
 <h2 id="kernels">Older kernels, and debugging</h2>
 <p>At startup the master logs what the workers get, such as <code>sandboxing workers: a seccomp filter and Landlock (ABI 6)</code>. On a kernel without Landlock, or one where it isn't turned on (it is listed in <code>/sys/kernel/security/lsm</code> when it is), workers get the seccomp filter alone and the log says so. A worker that can't apply the sandbox at all doesn't start.</p>
 <p><code>gdb</code> and <code>strace</code> need <code>ptrace</code>, which the sandbox refuses. Start the server with <code>--no-sandbox</code> to turn the whole thing off for that run, without changing the code.</p>

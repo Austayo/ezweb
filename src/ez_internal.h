@@ -3,6 +3,7 @@
 #define EZ_INTERNAL_H
 
 #include "ez/ez.h"
+#include "ez/tls_driver.h"
 #include "ez/websocket.h"
 
 #include <pthread.h>
@@ -58,11 +59,9 @@ int ez_html_escape(ez_buf *out, const char *s, size_t len);
 bool ez_is_token(const char *s, size_t len);       /* a valid header name */
 bool ez_is_field_value(const char *s, size_t len); /* no control characters except tab */
 
-/* ---- Logging ---- */
-enum { EZ_LOG_ERROR = 0, EZ_LOG_WARN, EZ_LOG_INFO, EZ_LOG_DEBUG };
+/* ---- Logging (ez_log() and the levels are in ez.h) ---- */
 extern int ez_log_level;
 extern char ez_log_who[16]; /* "master", "w0", "w1", ... */
-void ez_log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* Copies s into out for a log line, replacing control characters, quotes and backslashes. */
 void ez_log_sanitize(char *out, size_t n, const char *s, size_t len);
 
@@ -96,6 +95,10 @@ typedef struct ez_config {
     bool trust_proxy; /* take the client address from X-Forwarded-For on loopback connections */
     bool no_sandbox;  /* --no-sandbox */
     bool dev;         /* --dev */
+    const char *tls_cert, *tls_key; /* --tls-cert, --tls-key */
+    const char *http_port;          /* --http-port: plain HTTP that redirects to HTTPS */
+    const char *acme_dir;           /* --acme-dir */
+    bool https;                     /* the TLS driver's start() turned HTTPS on */
 } ez_config;
 
 /* ---- Byte scanning (scan.c): AVX2 or SSE2 on x86-64, NEON on aarch64, plain C elsewhere ---- */
@@ -220,6 +223,7 @@ struct ez_req {
     size_t non_end;
     const char *peer;         /* the client's address, as text */
     bool trust_proxy;         /* --trust-proxy */
+    bool https;               /* it came over TLS */
     struct ez_sec_req *sec;   /* session and CSRF state (security.c), made when first needed */
 };
 
@@ -248,6 +252,7 @@ struct ez_res {
     bool error_page; /* the body is a standard error page the status page handler may replace */
     size_t nkeep;    /* headers set by middleware before the handler ran; errors keep these */
     bool upgrade;    /* a 101 switching the connection to WebSocket (ez_ws_accept) */
+    bool https;      /* answering a request that came over HTTPS: cookies get Secure */
     ez_arena *arena;
 };
 
@@ -286,6 +291,9 @@ ez_route_result ez_router_match(const ez_router *r, ez_req *req, ez_handler *fn,
  * segment (trailing slash) is allowed. Returns the length, or -1 when refused or too long. */
 ssize_t ez_static_rel_path(const ez_str *segs, size_t nseg, char *out, size_t n);
 const char *ez_mime_type(const char *path);
+/* Opens rel (relative, no "..") under dirfd for reading, refusing anything that resolves outside
+ * it. Returns the fd, or -1. */
+int ez_open_beneath(int dirfd, const char *rel);
 
 typedef struct ez_static_mount {
     int dirfd;
@@ -308,6 +316,9 @@ struct ez_app {
     struct ez_db *dbs; /* from ez_db_add() */
     struct ez_security *sec; /* sessions, CSRF, rate limits (security.c) */
     struct ez_sandbox *sandbox; /* ez_sandbox() and ez_sandbox_allow() (sandbox.c) */
+    const ez_tls_driver *tls; /* from ez_tls_driver_set() */
+    void *tls_ctx;
+    int acme_fd; /* --acme-dir, opened by the master; -1 when not given */
 };
 
 void ez_app_free(ez_app *app);
@@ -343,10 +354,11 @@ void ez_dev_watch_stop(ez_dev_watch *w);
  * files changed, EZ_DEV_IDLE otherwise. */
 int ez_dev_poll(ez_dev_watch *w, uint64_t now);
 int ez_dev_reload_pages(void);
-/* Runs the new build in this process, handing over listen_fd. Returns only on failure. */
-void ez_dev_exec(const ez_dev_watch *w, char **argv, int listen_fd);
-/* The listening socket a restart handed over, or -1. */
-int ez_dev_inherited_listener(void);
+/* Runs the new build in this process, handing over the listening sockets (redirect_fd may be -1).
+ * Returns only on failure. */
+void ez_dev_exec(const ez_dev_watch *w, char **argv, int listen_fd, int redirect_fd);
+/* The listening socket a restart handed over, or -1; *redirect_fd gets the --http-port one, or -1. */
+int ez_dev_inherited_listener(int *redirect_fd);
 /* Memory shared by the master and every worker (mapped before they fork), and robust
  * process-shared locks for it: when a process dies holding one, the next to lock it gets it. */
 void *ez_shm_new(size_t size);
@@ -455,7 +467,8 @@ void ez_pubsub_poll(void); /* delivers what's been published since the last call
 extern pid_t ez_master_pid;
 /* True in a worker process, where ez_watch_fd() and coroutine waits are available. */
 bool ez_in_worker(void);
-int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, unsigned idx);
+/* redirect_fd: the --http-port socket, or -1. */
+int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, int redirect_fd, unsigned idx);
 /* Resumes a request's coroutine from the event loop, soon: for waking a coroutine that paused
  * itself with ez_coro_yield() while waiting for something other than a file descriptor. */
 void ez_worker_resume_soon(ez_coro *coro);

@@ -131,6 +131,11 @@ uint64_t ez_now_us(void)
 int ez_log_level = EZ_LOG_INFO;
 char ez_log_who[16] = "master";
 
+void ez_log_process_name(const char *name)
+{
+    snprintf(ez_log_who, sizeof ez_log_who, "%s", name ? name : "");
+}
+
 void ez_log(int level, const char *fmt, ...)
 {
     static const char *const names[] = { "error", "warn", "info", "debug" };

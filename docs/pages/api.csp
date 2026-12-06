@@ -50,6 +50,10 @@
 <dl class="terms">
   <dt><code>int ez_main(int argc, char **argv, ez_setup_fn setup);</code></dt>
   <dd>Runs the server: reads the <a href="/config">command-line options</a>, calls <code>setup</code>, opens the port, starts one worker per CPU and supervises them until <code>SIGTERM</code> or <code>SIGINT</code>. Returns the process's exit code: 0 after a clean stop or <code>--help</code>, 2 for bad options, 1 if setup or start-up fails. Call it from <code>main</code> and return its result.</dd>
+  <dt><code>void ez_log(int level, const char *fmt, ...);</code></dt>
+  <dd>Writes a line to the <a href="/lifecycle#log">log</a>, with the time and the process, if <code>level</code> (<code>EZ_LOG_ERROR</code>, <code>EZ_LOG_WARN</code>, <code>EZ_LOG_INFO</code> or <code>EZ_LOG_DEBUG</code>) is within <code>--log-level</code>. <code>printf</code>-style.</dd>
+  <dt><code>void ez_log_process_name(const char *name);</code></dt>
+  <dd>The name in the log's second column for this process, for a helper process an add-on starts. Up to 15 characters.</dd>
 </dl>
 
 <h2 id="routes">Routes and static files</h2>
@@ -98,6 +102,8 @@
   <dd>A NUL-terminated copy of <code>s</code> in the request's memory, for functions that take a C string (a form field for <code>ez_sign_in()</code>, say). <code>NULL</code> past the per-request limit.</dd>
   <dt><code>const char *ez_req_client_ip(ez_req *req);</code></dt>
   <dd>The client's IP address as text, such as <code>192.0.2.7</code> or <code>2001:db8::1</code>. With <code>--trust-proxy</code>, a request from a loopback address gives the last address in its <code>X-Forwarded-For</code> header instead.</dd>
+  <dt><code>bool ez_req_is_https(const ez_req *req);</code></dt>
+  <dd>Whether the request came over HTTPS: directly, or, with <code>--trust-proxy</code>, from a loopback address with <code>X-Forwarded-Proto: https</code>.</dd>
   <dt><code>int ez_req_set_item(ez_req *req, const char *key, void *value);</code></dt>
   <dd>Stores a value under a key for the rest of the request; replaces an existing key. The key and value must stay valid for the request. At most 8 keys; -1 when full.</dd>
   <dt><code>void *ez_req_item(const ez_req *req, const char *key);</code></dt>
@@ -201,7 +207,9 @@
     <tr><td><code>&lt;ez/security.h&gt;</code></td><td><code>ez</code></td><td>Sessions, sign-in and roles, <code>ez_protect</code>, CSRF, rate limits. See <a href="/security">Security</a>.</td></tr>
     <tr><td><code>&lt;ez/crypto.h&gt;</code></td><td><code>ez</code></td><td>SHA-1, SHA-256, HMAC, PBKDF2, Base64, SipHash, random bytes, constant-time comparison.</td></tr>
     <tr><td><code>&lt;ez/websocket.h&gt;</code></td><td><code>ez</code></td><td>WebSockets and publishing to topics. See <a href="/websockets">WebSockets</a>.</td></tr>
-    <tr><td><code>&lt;ez/sandbox.h&gt;</code></td><td><code>ez</code></td><td><code>ez_sandbox</code> and <code>ez_sandbox_allow</code>. See <a href="/sandbox">Sandbox</a>.</td></tr>
+    <tr><td><code>&lt;ez/sandbox.h&gt;</code></td><td><code>ez</code></td><td><code>ez_sandbox</code> and <code>ez_sandbox_allow</code>, and <code>ez_sandbox_helper</code> for an add-on's own helper process. See <a href="/sandbox">Sandbox</a>.</td></tr>
+    <tr><td><code>&lt;ez/tls_driver.h&gt;</code></td><td><code>ez</code></td><td>The interface a TLS library's driver implements, and <code>ez_tls_driver_set</code>.</td></tr>
+    <tr><td><code>&lt;ez/tls.h&gt;</code></td><td><code>ez_tls</code></td><td><code>ez_tls()</code> and <code>ez_tls_opts</code>, the HTTPS add-on. See <a href="/https">HTTPS</a>.</td></tr>
     <tr><td><code>&lt;ez/sqlite.h&gt;</code></td><td><code>ez_sqlite</code></td><td><code>ez_sqlite_driver()</code>, the SQLite add-on.</td></tr>
     <tr><td><code>&lt;ez/pg.h&gt;</code></td><td><code>ez_pg</code></td><td><code>ez_pg_driver()</code>, the PostgreSQL add-on.</td></tr>
     <tr><td><code>&lt;ez/password.h&gt;</code></td><td><code>ez_password</code></td><td>Argon2id: <code>ez_password_hash</code>, <code>ez_password_verify</code>, <code>ez_password_needs_rehash</code>, <code>ez_password_set_cost</code>.</td></tr>

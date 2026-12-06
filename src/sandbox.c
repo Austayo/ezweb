@@ -213,6 +213,11 @@ static int apply_landlock(const ez_app *app)
             return -1;
         }
     }
+    if (app->acme_fd >= 0 && add_rule(rs, app->acme_fd, LL_READ, attr.handled_access_fs) != 0) {
+        ez_log(EZ_LOG_ERROR, "sandbox: can't allow --acme-dir: %s", strerror(errno));
+        close(rs);
+        return -1;
+    }
     const struct ez_sandbox *sb = app->sandbox;
     for (size_t i = 0; i < sb->nrules; i++) {
         uint64_t access = (sb->rules[i].access & EZ_SANDBOX_WRITE) ? LL_WRITE : LL_READ;
@@ -464,6 +469,108 @@ static int apply_seccomp(void)
     ez_log(EZ_LOG_ERROR, "sandbox: can't install the seccomp filter: %s", strerror(errno));
     return -1;
 }
+
+/* Helper processes (ez_sandbox_helper): only these calls are allowed, everything else is refused. */
+static const int helper_allowed[] = {
+    __NR_read, __NR_write, __NR_readv, __NR_writev, __NR_pread64, __NR_close, __NR_lseek,
+    __NR_fstat, __NR_recvmsg, __NR_sendmsg, __NR_recvfrom, __NR_sendto, __NR_ppoll,
+    __NR_epoll_pwait, __NR_epoll_ctl, __NR_epoll_create1, __NR_fcntl, __NR_mmap, __NR_munmap,
+    __NR_mremap, __NR_mprotect, __NR_madvise, __NR_brk, __NR_futex, __NR_getrandom,
+    __NR_clock_gettime, __NR_clock_nanosleep, __NR_nanosleep, __NR_gettimeofday, __NR_getpid,
+    __NR_gettid, __NR_getppid, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
+    __NR_rt_sigreturn, __NR_rt_sigprocmask, __NR_rt_sigaction, __NR_sigaltstack,
+    __NR_restart_syscall, __NR_exit, __NR_exit_group, __NR_tgkill, __NR_sched_yield,
+    __NR_prlimit64,
+#ifdef __NR_newfstatat
+    __NR_newfstatat,
+#endif
+#ifdef __NR_fstatat64
+    __NR_fstatat64,
+#endif
+#ifdef __NR_fstat64
+    __NR_fstat64,
+#endif
+#ifdef __NR_statx
+    __NR_statx,
+#endif
+#ifdef __NR_poll
+    __NR_poll,
+#endif
+#ifdef __NR_epoll_wait
+    __NR_epoll_wait,
+#endif
+#ifdef __NR_epoll_pwait2
+    __NR_epoll_pwait2,
+#endif
+#ifdef __NR_fcntl64
+    __NR_fcntl64,
+#endif
+#ifdef __NR_mmap2
+    __NR_mmap2,
+#endif
+#ifdef __NR__llseek
+    __NR__llseek,
+#endif
+#ifdef __NR_sigreturn
+    __NR_sigreturn,
+#endif
+#ifdef __NR_futex_time64
+    __NR_futex_time64,
+#endif
+#ifdef __NR_clock_gettime64
+    __NR_clock_gettime64,
+#endif
+#ifdef __NR_clock_nanosleep_time64
+    __NR_clock_nanosleep_time64,
+#endif
+#ifdef __NR_ppoll_time64
+    __NR_ppoll_time64,
+#endif
+#ifdef __NR_getuid32
+    __NR_getuid32, __NR_geteuid32, __NR_getgid32, __NR_getegid32,
+#endif
+#ifdef __NR_ugetrlimit
+    __NR_ugetrlimit,
+#endif
+};
+
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define ARG2_LOW (offsetof(struct seccomp_data, args[2]) + 4)
+#else
+#define ARG2_LOW offsetof(struct seccomp_data, args[2])
+#endif
+
+static int apply_helper_seccomp(void)
+{
+    struct sock_filter prog[2 * (sizeof helper_allowed / sizeof helper_allowed[0]) + 16];
+    unsigned short n = 0;
+    EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)));
+    EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SB_ARCH, 1, 0));
+    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+    EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)));
+#ifdef __x86_64__
+    EMIT(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1));
+    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
+#endif
+    /* openat: for reading only. */
+    EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 0, 4));
+    EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ARG2_LOW));
+    EMIT(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0, 1));
+    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
+    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    for (size_t i = 0; i < sizeof helper_allowed / sizeof helper_allowed[0]; i++) {
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)helper_allowed[i], 0, 1));
+        EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    }
+    EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
+
+    struct sock_fprog fprog = { .len = n, .filter = prog };
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fprog) == 0 ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) == 0)
+        return 0;
+    ez_log(EZ_LOG_ERROR, "sandbox: can't install the seccomp filter: %s", strerror(errno));
+    return -1;
+}
 #endif
 
 /* ---- Putting it together ---- */
@@ -481,6 +588,49 @@ int ez_sandbox_apply(const ez_app *app)
         return -1;
 #ifdef SB_ARCH
     if (apply_seccomp() != 0)
+        return -1;
+#endif
+    return 0;
+}
+
+int ez_sandbox_helper(const char *const *read_paths)
+{
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        ez_log(EZ_LOG_ERROR, "sandbox: PR_SET_NO_NEW_PRIVS: %s", strerror(errno));
+        return -1;
+    }
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    int abi = landlock_abi();
+    if (abi > 0) {
+        struct ll_ruleset_attr attr = { .handled_access_fs = handled_for(abi) };
+        if (abi >= 6)
+            attr.scoped = LL_SCOPE_ABSTRACT_UNIX | LL_SCOPE_SIGNAL;
+        int rs = (int)syscall(LL_CREATE_RULESET, &attr, sizeof attr, 0);
+        if (rs < 0) {
+            ez_log(EZ_LOG_ERROR, "sandbox: landlock_create_ruleset: %s", strerror(errno));
+            return -1;
+        }
+        for (size_t i = 0; read_paths && read_paths[i]; i++) {
+            int fd = open(read_paths[i], O_PATH | O_CLOEXEC);
+            if (fd < 0 || add_rule(rs, fd, LL_READ, attr.handled_access_fs) != 0) {
+                ez_log(EZ_LOG_ERROR, "sandbox: can't allow %s: %s", read_paths[i], strerror(errno));
+                if (fd >= 0)
+                    close(fd);
+                close(rs);
+                return -1;
+            }
+            close(fd);
+        }
+        int rc = (int)syscall(LL_RESTRICT_SELF, rs, 0);
+        int saved = errno;
+        close(rs);
+        if (rc != 0) {
+            ez_log(EZ_LOG_ERROR, "sandbox: landlock_restrict_self: %s", strerror(saved));
+            return -1;
+        }
+    }
+#ifdef SB_ARCH
+    if (apply_helper_seccomp() != 0)
         return -1;
 #endif
     return 0;

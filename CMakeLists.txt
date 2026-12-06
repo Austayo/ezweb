@@ -110,6 +110,15 @@ if(SODIUM_INCLUDE_DIR AND SODIUM_LIBRARY AND Threads_FOUND)
 else()
   message(STATUS "libsodium not found: skipping ez_password (apt install libsodium-dev)")
 endif()
+# HTTPS with OpenSSL 3, the private key in a process of its own.
+find_package(OpenSSL 3.0 QUIET)
+if(OPENSSL_FOUND)
+  add_library(ez_tls STATIC addons/tls/ez_tls.c addons/tls/keyproc.c addons/tls/keyprov.c)
+  target_include_directories(ez_tls PUBLIC addons/tls/include PRIVATE addons/tls)
+  target_link_libraries(ez_tls PUBLIC ez OpenSSL::SSL OpenSSL::Crypto PRIVATE ez_flags)
+else()
+  message(STATUS "OpenSSL 3 not found: skipping ez_tls (apt install libssl-dev)")
+endif()
 
 if(EZ_FUZZ)
   add_executable(fuzz_http fuzz/fuzz_http.c)
@@ -249,6 +258,16 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_ws_test PRIVATE ez_flags)
   add_test(NAME websocket COMMAND ez_ws_test $<TARGET_FILE:ez_ws_app>)
   set_tests_properties(websocket PROPERTIES TIMEOUT 120)
+
+  # HTTPS: handshakes, ciphers, the key process, tickets across workers, reloading, redirects.
+  if(TARGET ez_tls)
+    add_executable(ez_tls_app tests/tls_app.c)
+    target_link_libraries(ez_tls_app PRIVATE ez_tls ez ez_flags)
+    add_executable(ez_tls_test tests/tls_test.c)
+    target_link_libraries(ez_tls_test PRIVATE OpenSSL::SSL OpenSSL::Crypto ez_flags)
+    add_test(NAME tls COMMAND ez_tls_test $<TARGET_FILE:ez_tls_app>)
+    set_tests_properties(tls PROPERTIES TIMEOUT 180)
+  endif()
 
   # The sandbox: refused system calls, files in and out of the allowed paths, --no-sandbox.
   add_executable(ez_sandbox_app tests/sandbox_app.c)

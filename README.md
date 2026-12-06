@@ -7,12 +7,12 @@ working name.
 ezweb is **source-available** under the Apache License 2.0 with the Commons Clause: you may use,
 change and share it, but not sell it. See [Licence](#licence).
 
-Status: milestones 1 to 3 are done, and most of 4 to 6. Built: the HTTP server core, Razor-style
+Status: milestones 1 to 4 are done, and most of 5 and 6. Built: the HTTP server core, Razor-style
 pages compiled to C, three run modes (inline, coroutines, callbacks), databases (SQLite and
 PostgreSQL add-ons, typed queries, migrations), sessions, sign-in, CSRF, rate limits, Argon2id
-passwords, WebSockets, sandboxed workers and a dev mode that reloads the browser. Still to come:
-HTTPS, WebAssembly extensions, a reverse proxy and the ASP.NET Core benchmark (see the roadmap
-below).
+passwords, HTTPS with the private key in a process of its own, WebSockets, sandboxed workers
+and a dev mode that reloads the browser. Still to come: WebAssembly extensions, a reverse proxy
+and the ASP.NET Core benchmark (see the roadmap below).
 
 The full documentation is in [docs/](docs), a site that is itself an ezweb app: build and run
 it to read it (see [docs/README.md](docs/README.md)). [examples/demo](examples/demo) is a
@@ -48,6 +48,12 @@ complete example app.
   `ez_protect` for paths, CSRF tokens and same-site checks, rate limits per client or per key,
   and `--trust-proxy`. The `ez_password` add-on hashes with Argon2id (libsodium) on a thread of
   its own.
+- **HTTPS** (the `ez_tls` add-on, OpenSSL 3): TLS 1.2 and 1.3 with AEAD ciphers only. The
+  private key stays in a small sandboxed process that signs handshakes for the workers, so a
+  bug in a worker can't leak it. AES-GCM comes first on processors with AES instructions,
+  ChaCha20-Poly1305 on those without (the Raspberry Pi 4). Session tickets shared by every
+  worker, `SIGHUP` reloads of renewed certificates, `--http-port` redirects with ACME
+  challenges for certbot, HSTS, `Secure` cookies, and kernel TLS where the module is loaded.
 - **WebSockets** (`<ez/websocket.h>`): RFC 6455, with topics that reach clients on every worker
   through shared memory, origin checks, and callbacks that may wait in coroutine mode.
 - **Sandboxed workers** (`ez_sandbox`): a seccomp filter (no `execve`, no new processes, no
@@ -95,8 +101,8 @@ complete example app.
 - **Logging**: one access-log line per request, with control characters stripped so log lines
   can't be forged.
 
-The core has no third-party dependencies; add-ons that wrap other software (SQLite, libsodium)
-are separate libraries, built only when that software is installed. Its HTTP parser is its own: it reads RFC 9112 strictly
+The core has no third-party dependencies; add-ons that wrap other software (SQLite, libsodium,
+OpenSSL) are separate libraries, built only when that software is installed. Its HTTP parser is its own: it reads RFC 9112 strictly
 and refuses anything another server or proxy might read differently, which is how request
 smuggling works. It checks the longest parts of each request 16 or 32 bytes at a time, with
 SSE2 or AVX2 on x86-64 and NEON on 64-bit Arm, and is fuzzed side by side against
@@ -130,6 +136,7 @@ Optional software, each skipped (with a message) when it isn't installed:
 |---------------------------------|-----------------------------------------------------------|
 | `libsqlite3-dev`                | the `ez_sqlite` add-on, `ez_sqlc`, and their tests        |
 | `libsodium-dev`                 | the `ez_password` add-on (Argon2id) and its test          |
+| `libssl-dev`                    | the `ez_tls` add-on (HTTPS) and its test                  |
 | `pkg-config libllhttp-dev`      | the parser comparison fuzzer and the benchmark            |
 
 The PostgreSQL add-on needs nothing extra.
@@ -242,7 +249,7 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
 ## Tests
 
-`ctest` runs fourteen suites (fewer when optional software is missing). The first three:
+`ctest` runs fifteen suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
   - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
@@ -281,7 +288,8 @@ The others each start a real server where they can: **async** (the run modes), *
 `ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
 the protocol), **security** (sessions across workers, sign-in, CSRF, rate limits),
 **password**, **websocket** (a hand-written client: framing, errors, publishing across workers,
-shutdown), **sandbox** (what a worker may and may not do) and **dev** (reloading and restarting).
+shutdown), **tls** (an OpenSSL client: versions, ciphers, both key types, tickets across
+workers, reloads, redirects, and the key's absence from every worker's memory), **sandbox** (what a worker may and may not do) and **dev** (reloading and restarting).
 
 Fuzzing ([fuzz/fuzz_http.c](fuzz/fuzz_http.c)):
 
@@ -340,6 +348,7 @@ src/dev.c              --dev: watching files, restarting, the reload script
 addons/sqlite/         the SQLite driver
 addons/pg/             the PostgreSQL driver
 addons/password/       Argon2id password hashing
+addons/tls/            HTTPS with OpenSSL, and the key process
 tools/ez_cspc.c        the page compiler (.csp to C)
 tools/ez_sqlc.c        named SQL queries to typed C functions
 cmake/EzPages.cmake    ez_add_pages() for CMake
@@ -357,11 +366,10 @@ tests/, fuzz/, bench/  tests, fuzzing and the parser benchmark
    status pages, middleware, forms, cookies, redirects.
 3. **Data**: done. Run modes, the database driver interface, the SQLite add-on, typed query
    code generation and migrations.
-4. **Security**: done except TLS. Sessions, Argon2id passwords, CSRF protection, rate limiting
-   and seccomp/Landlock sandboxing of workers are built. Still to come: TLS with the private key
-   held in a separate process. TLS will come from a mature library, not new code, using the
-   processor's AES instructions where it has them and ChaCha20-Poly1305 where it doesn't (the
-   Raspberry Pi 4 has none).
+4. **Security**: done. Sessions, Argon2id passwords, CSRF protection, rate limiting,
+   seccomp/Landlock sandboxing of workers, and HTTPS through OpenSSL with the private key held
+   in a separate, sandboxed process, using AES-GCM where the processor has AES instructions and
+   ChaCha20-Poly1305 where it doesn't (the Raspberry Pi 4).
 5. **Extensibility**: WebSockets and dev-mode reloading are built. Still to come: WebAssembly
    plugins (WAMR), and a reverse proxy so an existing web app can run behind ezweb and move
    across one page at a time.

@@ -206,6 +206,15 @@ static bool from_trusted_proxy(const ez_req *req)
     return req->trust_proxy && (strncmp(peer, "127.", 4) == 0 || strcmp(peer, "::1") == 0);
 }
 
+bool ez_req_is_https(const ez_req *req)
+{
+    if (req->https)
+        return true;
+    ez_str proto;
+    return from_trusted_proxy(req) && ez_req_header(req, "X-Forwarded-Proto", &proto) &&
+           ez_str_ieq_cstr(proto, "https");
+}
+
 const char *ez_req_client_ip(ez_req *req)
 {
     const char *peer = req->peer ? req->peer : "";

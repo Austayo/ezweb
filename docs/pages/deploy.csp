@@ -1,6 +1,6 @@
 @page "/deploy"
 @layout layout
-<div class="callout warn"><strong>No HTTPS yet</strong><p>Until ezweb has HTTPS, run it on a local network you trust and reach it from outside through a VPN such as WireGuard, or put an HTTPS reverse proxy (Caddy, nginx) in front of it on the same machine and start ezweb with <code>--bind 127.0.0.1 --trust-proxy</code>. Never open its port straight to the internet.</p></div>
+<p>Building for release, running under systemd with or without HTTPS, restarting without dropping requests, and building for Arm.</p>
 
 <h2 id="build">A release build</h2>
 <pre><code>cmake --preset release
@@ -43,11 +43,42 @@ journalctl -u myapp -f          <span class="c"># the log: ezweb writes to stand
   <li>The service's own hardening and ezweb's <a href="/sandbox">sandbox</a> work together: systemd limits the whole service, the sandbox limits each worker further.</li>
 </ul>
 
+<h2 id="https">With HTTPS</h2>
+<p>Let's Encrypt keeps private keys readable only by root, so a service with HTTPS starts as root and switches to its own account with <code>--user</code>. The master opens both ports, runs <code>setup</code> and starts the <a href="/https#key">key process</a>, then switches. The key process switches too, keeping only the right to read root-only files, so it can read the key again after a renewal.</p>
+<span class="file">/etc/systemd/system/myapp.service</span>
+<pre><code>[Unit]
+Description=My app (ezweb)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/myapp
+ExecStart=/opt/myapp/myapp --port 443 --http-port 80 --user myapp \
+    --tls-cert /etc/letsencrypt/live/example.com/fullchain.pem \
+    --tls-key /etc/letsencrypt/live/example.com/privkey.pem \
+    --acme-dir /var/lib/myapp/acme
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+TimeoutStopSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/myapp
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+<ul>
+  <li>Getting the first certificate, and renewing it, is on <a href="/https#certbot">HTTPS</a>. certbot's deploy hook runs <code>systemctl reload myapp</code>, which reads the new certificate without dropping a connection.</li>
+  <li><code>Restart=on-failure</code> matters more here: if the key process ever dies, the server stops with status 1 rather than run without it.</li>
+  <li>Prefer an ECDSA certificate, certbot's default since version 2.0: its handshakes cost the server far less than RSA's, which counts on a small machine.</li>
+</ul>
+
 <h2 id="restart">Restarting</h2>
 <table>
   <thead><tr><th>Command</th><th>Effect</th></tr></thead>
   <tbody>
-    <tr><td><code>systemctl reload myapp</code></td><td>Sends <code>SIGHUP</code>: a rolling restart. Fresh workers take over and the old ones finish their requests; nothing is dropped. The program and its setup stay the same.</td></tr>
+    <tr><td><code>systemctl reload myapp</code></td><td>Sends <code>SIGHUP</code>: a rolling restart. Fresh workers take over and the old ones finish their requests; nothing is dropped. The program and its setup stay the same, but with HTTPS the certificate and key are read again.</td></tr>
     <tr><td><code>systemctl restart myapp</code></td><td>Stops the server gracefully and starts it again. Needed to run a new build.</td></tr>
     <tr><td><code>systemctl stop myapp</code></td><td>Graceful stop: workers finish their requests, up to the drain timeout.</td></tr>
   </tbody>
@@ -82,7 +113,8 @@ cmake --build build/arm64</code></pre>
 
 <h2 id="checklist">Before going live</h2>
 <ul>
-  <li>Bind to the address you mean (<code>--bind</code>): the LAN interface, or <code>127.0.0.1</code> behind a VPN endpoint.</li>
+  <li>Bind to the address you mean (<code>--bind</code>): the LAN interface, or <code>127.0.0.1</code> behind a VPN endpoint or proxy.</li>
+  <li>Anything reachable from outside a network you trust gets <a href="/https">HTTPS</a>, with <code>--http-port 80</code> so plain links still arrive. Turn on <code>Strict-Transport-Security</code> once it works.</li>
   <li>Run as an account that owns nothing but the app's data. Never as root.</li>
   <li>Set a <code>Content-Security-Policy</code> in middleware.</li>
   <li>Keep secrets (API keys, passwords) out of the source tree and out of static directories. Read them in <code>setup</code> from a file only the service account can read.</li>

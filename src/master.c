@@ -2,12 +2,14 @@
  * then starts and supervises the workers.
  *
  *   SIGTERM / SIGINT  graceful stop: workers finish what they're doing, then exit
- *   SIGHUP            rolling restart: new workers start, old ones drain and exit
+ *   SIGHUP            rolling restart: new workers start, old ones drain and exit; with HTTPS
+ *                     the certificate and key are read again first
  *   a worker crashes  it is restarted (after a second if it keeps crashing straight away)
  */
 #include "ez_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <grp.h>
 #include <netdb.h>
@@ -50,6 +52,15 @@ int ez_set_run_mode(ez_app *app, ez_run_mode mode, size_t stack_size)
     return 0;
 }
 
+int ez_tls_driver_set(ez_app *app, const ez_tls_driver *drv, void *ctx)
+{
+    if (!app || !drv || (app->tls && app->tls != drv))
+        return -1;
+    app->tls = drv;
+    app->tls_ctx = ctx;
+    return 0;
+}
+
 void ez_app_free(ez_app *app)
 {
     ez_db_free_all(app);
@@ -61,6 +72,9 @@ void ez_app_free(ez_app *app)
         free(app->mounts[i]);
     }
     app->nmounts = 0;
+    if (app->acme_fd >= 0)
+        close(app->acme_fd);
+    app->acme_fd = -1;
 }
 
 /* ---- Options ---- */
@@ -105,6 +119,12 @@ static void usage(FILE *f, const char *prog)
             "      --drain-timeout MS      time workers get to finish when stopping (default 10000)\n"
             "      --trust-proxy           behind a reverse proxy on this machine: take the client's\n"
             "                              address from X-Forwarded-For on loopback connections\n"
+            "      --tls-cert FILE         serve HTTPS with this certificate chain (PEM); the app\n"
+            "                              must use the TLS add-on (ez_tls)\n"
+            "      --tls-key FILE          the certificate's private key (PEM)\n"
+            "      --http-port PORT        also listen for plain HTTP on PORT, redirecting to HTTPS\n"
+            "      --acme-dir DIR          on that port, serve /.well-known/acme-challenge/ from DIR\n"
+            "                              (for certbot certonly --webroot -w DIR)\n"
             "      --dev                   development: restart when the program is rebuilt, reload\n"
             "                              pages in the browser, debug logging, bind 127.0.0.1\n"
             "      --no-sandbox            run workers without the sandbox the app asked for (to\n"
@@ -153,7 +173,11 @@ enum {
     OPT_REQUEST_MEMORY,
     OPT_TRUST_PROXY,
     OPT_NO_SANDBOX,
-    OPT_DEV
+    OPT_DEV,
+    OPT_TLS_CERT,
+    OPT_TLS_KEY,
+    OPT_HTTP_PORT,
+    OPT_ACME_DIR
 };
 
 /* Returns 0 to run, 1 to exit successfully (--help), 2 for a usage error. */
@@ -175,6 +199,10 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
         { "trust-proxy", no_argument, NULL, OPT_TRUST_PROXY },
         { "no-sandbox", no_argument, NULL, OPT_NO_SANDBOX },
         { "dev", no_argument, NULL, OPT_DEV },
+        { "tls-cert", required_argument, NULL, OPT_TLS_CERT },
+        { "tls-key", required_argument, NULL, OPT_TLS_KEY },
+        { "http-port", required_argument, NULL, OPT_HTTP_PORT },
+        { "acme-dir", required_argument, NULL, OPT_ACME_DIR },
         { "quiet", no_argument, NULL, 'q' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
@@ -251,6 +279,14 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
         case OPT_TRUST_PROXY: cfg->trust_proxy = true; break;
         case OPT_NO_SANDBOX: cfg->no_sandbox = true; break;
         case OPT_DEV: cfg->dev = true; break;
+        case OPT_TLS_CERT: cfg->tls_cert = optarg; break;
+        case OPT_TLS_KEY: cfg->tls_key = optarg; break;
+        case OPT_HTTP_PORT:
+            if (parse_number(optarg, 0, 65535, &v) != 0)
+                goto bad;
+            cfg->http_port = optarg;
+            break;
+        case OPT_ACME_DIR: cfg->acme_dir = optarg; break;
         case 'q': cfg->access_log = false; break;
         case 'h': usage(stdout, prog); return 1;
         default: usage(stderr, prog); return 2;
@@ -276,16 +312,16 @@ bad:
 
 static void log_listener(int fd, const char *note);
 
-static int open_listener(const ez_config *cfg)
+static int open_listener(const char *bind_addr, const char *port, const char *note)
 {
     struct addrinfo hints = { 0 };
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
     struct addrinfo *res;
-    int rc = getaddrinfo(cfg->bind, cfg->port, &hints, &res);
+    int rc = getaddrinfo(bind_addr, port, &hints, &res);
     if (rc != 0) {
-        ez_log(EZ_LOG_ERROR, "can't resolve %s:%s: %s", cfg->bind, cfg->port, gai_strerror(rc));
+        ez_log(EZ_LOG_ERROR, "can't resolve %s:%s: %s", bind_addr, port, gai_strerror(rc));
         return -1;
     }
     int fd = -1, last_errno = 0;
@@ -305,10 +341,10 @@ static int open_listener(const ez_config *cfg)
     }
     freeaddrinfo(res);
     if (fd < 0) {
-        ez_log(EZ_LOG_ERROR, "can't listen on %s:%s: %s", cfg->bind, cfg->port, strerror(last_errno));
+        ez_log(EZ_LOG_ERROR, "can't listen on %s:%s: %s", bind_addr, port, strerror(last_errno));
         return -1;
     }
-    log_listener(fd, "");
+    log_listener(fd, note);
     return fd;
 }
 
@@ -355,16 +391,23 @@ static void noop_handler(int sig)
     (void)sig;
 }
 
-static pid_t spawn_worker(const ez_config *cfg, const ez_app *app, int lfd, unsigned idx)
+static pid_t spawn_worker(const ez_config *cfg, const ez_app *app, int lfd, int rfd, unsigned idx)
 {
     /* Connections opened during setup (and any threads behind them) stay out of the workers. */
     ez_db_close_all(app);
+    const ez_tls_driver *tls = cfg->https ? app->tls : NULL;
+    if (tls && tls->fork_prepare && tls->fork_prepare(app->tls_ctx, idx) != 0)
+        return -1;
     pid_t pid = fork();
+    if (pid != 0 && tls && tls->fork_parent)
+        tls->fork_parent(app->tls_ctx, idx);
     if (pid < 0) {
         ez_log(EZ_LOG_ERROR, "fork: %s", strerror(errno));
         return -1;
     }
     if (pid == 0) {
+        if (tls && tls->fork_child)
+            tls->fork_child(app->tls_ctx, idx);
         /* The terminal's Ctrl+C and SIGHUP are for the master; SIGTERM is read via signalfd. */
         signal(SIGINT, SIG_IGN);
         signal(SIGHUP, SIG_IGN);
@@ -373,7 +416,7 @@ static pid_t spawn_worker(const ez_config *cfg, const ez_app *app, int lfd, unsi
         sigemptyset(&mask);
         sigaddset(&mask, SIGTERM);
         sigprocmask(SIG_SETMASK, &mask, NULL);
-        _exit(ez_worker_run(cfg, app, lfd, idx));
+        _exit(ez_worker_run(cfg, app, lfd, rfd, idx));
     }
     return pid;
 }
@@ -437,6 +480,7 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     memset(&app, 0, sizeof app);
     ez_router_init(&app.router);
     app.stack_size = 256 * 1024;
+    app.acme_fd = -1;
     if (setup && setup(&app) != 0) {
         ez_log(EZ_LOG_ERROR, "application setup failed");
         ez_app_free(&app);
@@ -448,31 +492,71 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
         return 1;
     }
 
-    int lfd = cfg.dev ? ez_dev_inherited_listener() : -1;
-    bool inherited = lfd >= 0; /* a --dev restart: already listening, already the right user */
-    if (inherited)
-        log_listener(lfd, " (kept across the restart)");
-    else
-        lfd = open_listener(&cfg);
-    if (lfd < 0) {
+    /* HTTPS, while still root if started as root: the driver may need to read the key. */
+    const ez_tls_driver *tls = app.tls;
+    if ((cfg.tls_cert || cfg.tls_key) && !tls) {
+        ez_log(EZ_LOG_ERROR, "--tls-cert and --tls-key need the TLS add-on: link ez_tls and call "
+                             "ez_tls() in setup");
         ez_app_free(&app);
         return 1;
     }
+    if (tls) {
+        ez_tls_start info = { .cert = cfg.tls_cert, .key = cfg.tls_key, .user = cfg.user,
+                              .workers = cfg.workers, .dev = cfg.dev };
+        int on = tls->start(app.tls_ctx, &info);
+        if (on < 0) {
+            ez_log(EZ_LOG_ERROR, "can't set up HTTPS");
+            ez_app_free(&app);
+            return 1;
+        }
+        cfg.https = on > 0;
+    }
+    if (cfg.http_port && !cfg.https) {
+        ez_log(EZ_LOG_ERROR, "--http-port redirects to HTTPS, which needs --tls-cert and --tls-key");
+        goto fail_tls;
+    }
+    if (cfg.acme_dir && !cfg.http_port) {
+        ez_log(EZ_LOG_ERROR, "--acme-dir needs --http-port");
+        goto fail_tls;
+    }
+    if (cfg.acme_dir && (app.acme_fd = open(cfg.acme_dir, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0) {
+        ez_log(EZ_LOG_ERROR, "--acme-dir: can't open %s: %s", cfg.acme_dir, strerror(errno));
+        goto fail_tls;
+    }
+
+    int rfd = -1;
+    int lfd = cfg.dev ? ez_dev_inherited_listener(&rfd) : -1;
+    bool inherited = lfd >= 0; /* a --dev restart: already listening, already the right user */
+    if (inherited) {
+        log_listener(lfd, cfg.https ? " for HTTPS (kept across the restart)" : " (kept across the restart)");
+        if (rfd >= 0 && !cfg.http_port) {
+            close(rfd);
+            rfd = -1;
+        }
+        if (rfd >= 0)
+            log_listener(rfd, " to redirect to HTTPS (kept across the restart)");
+    } else {
+        lfd = open_listener(cfg.bind, cfg.port, cfg.https ? " for HTTPS" : "");
+    }
+    if (lfd >= 0 && cfg.http_port && rfd < 0) {
+        rfd = open_listener(cfg.bind, cfg.http_port, " to redirect to HTTPS");
+        if (rfd < 0) {
+            close(lfd);
+            lfd = -1;
+        }
+    }
+    if (lfd < 0)
+        goto fail_tls;
     if (geteuid() == 0) {
         if (cfg.user) {
-            if (drop_privileges(cfg.user) != 0) {
-                close(lfd);
-                ez_app_free(&app);
-                return 1;
-            }
+            if (drop_privileges(cfg.user) != 0)
+                goto fail_listen;
         } else {
             ez_log(EZ_LOG_WARN, "running as root; use --user to switch to an unprivileged account");
         }
     } else if (cfg.user && !inherited) {
         ez_log(EZ_LOG_ERROR, "--user needs the server to be started as root");
-        close(lfd);
-        ez_app_free(&app);
-        return 1;
+        goto fail_listen;
     }
 
     /* Signals are handled synchronously with sigtimedwait(). */
@@ -502,9 +586,11 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
     ez_dev_watch dev;
     bool dev_on = cfg.dev && ez_dev_watch_start(&dev, &app) == 0;
 
+    tls = cfg.https ? app.tls : NULL;
+    int exit_code = 0;
     uint64_t now = ez_now_ms();
     for (unsigned i = 0; i < cfg.workers; i++) {
-        slots[i].pid = spawn_worker(&cfg, &app, lfd, i);
+        slots[i].pid = spawn_worker(&cfg, &app, lfd, rfd, i);
         slots[i].started_ms = now;
         if (slots[i].pid < 0)
             slots[i].pid = 0;
@@ -519,6 +605,8 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
         int sig = sigtimedwait(&set, &si, &ts);
         now = ez_now_ms();
 
+        if (tls && tls->tick && !stopping)
+            tls->tick(app.tls_ctx);
         if (dev_on && !stopping && sig < 0) {
             int what = ez_dev_poll(&dev, now);
             if (what == EZ_DEV_RELOAD) {
@@ -526,8 +614,19 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
                 (void)ez_dev_reload_pages();
             } else if (what == EZ_DEV_RESTART) {
                 stop_workers_now(slots, cfg.workers, retiring, &nretiring);
-                ez_dev_exec(&dev, argv, lfd);
+                if (tls && tls->stop)
+                    tls->stop(app.tls_ctx);
+                ez_dev_exec(&dev, argv, lfd, rfd);
                 /* Still here: the new build didn't start. Carry on with this one. */
+                if (tls) {
+                    ez_tls_start info = { .cert = cfg.tls_cert, .key = cfg.tls_key, .user = NULL,
+                                          .workers = cfg.workers, .dev = cfg.dev };
+                    if (tls->start(app.tls_ctx, &info) <= 0) {
+                        ez_log(EZ_LOG_ERROR, "can't set HTTPS up again; stopping");
+                        exit_code = 1;
+                        break;
+                    }
+                }
                 now = ez_now_ms();
                 for (unsigned i = 0; i < cfg.workers; i++)
                     slots[i].respawn_at = now;
@@ -544,9 +643,11 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
             for (size_t i = 0; i < nretiring; i++)
                 kill(retiring[i], SIGTERM);
         } else if (sig == SIGHUP && !stopping) {
+            if (tls && tls->reload && tls->reload(app.tls_ctx) != 0)
+                ez_log(EZ_LOG_ERROR, "keeping the certificate already loaded");
             ez_log(EZ_LOG_INFO, "restarting workers");
             for (unsigned i = 0; i < cfg.workers; i++) {
-                pid_t fresh = spawn_worker(&cfg, &app, lfd, i);
+                pid_t fresh = spawn_worker(&cfg, &app, lfd, rfd, i);
                 if (fresh <= 0)
                     continue;
                 pid_t old = slots[i].pid;
@@ -573,9 +674,11 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
             }
             if (was_retiring)
                 continue;
+            bool was_worker = false;
             for (unsigned i = 0; i < cfg.workers; i++) {
                 if (slots[i].pid != pid)
                     continue;
+                was_worker = true;
                 slots[i].pid = 0;
                 if (!stopping) {
                     char why[96];
@@ -586,12 +689,24 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
                 }
                 break;
             }
+            if (!was_worker && tls && tls->child_exited &&
+                tls->child_exited(app.tls_ctx, pid, status) < 0 && !stopping) {
+                ez_log(EZ_LOG_ERROR, "HTTPS can't carry on; stopping");
+                exit_code = 1;
+                stopping = true;
+                kill_at = now + cfg.drain_timeout_ms + 2000;
+                for (unsigned i = 0; i < cfg.workers; i++)
+                    if (slots[i].pid > 0)
+                        kill(slots[i].pid, SIGTERM);
+                for (size_t i = 0; i < nretiring; i++)
+                    kill(retiring[i], SIGTERM);
+            }
         }
 
         if (!stopping) {
             for (unsigned i = 0; i < cfg.workers; i++) {
                 if (slots[i].pid == 0 && now >= slots[i].respawn_at) {
-                    pid_t fresh = spawn_worker(&cfg, &app, lfd, i);
+                    pid_t fresh = spawn_worker(&cfg, &app, lfd, rfd, i);
                     if (fresh > 0) {
                         slots[i].pid = fresh;
                         slots[i].started_ms = now;
@@ -621,9 +736,23 @@ int ez_main(int argc, char **argv, ez_setup_fn setup)
 
     if (dev_on)
         ez_dev_watch_stop(&dev);
+    if (tls && tls->stop)
+        tls->stop(app.tls_ctx);
     close(lfd);
+    if (rfd >= 0)
+        close(rfd);
     ez_pubsub_free();
     ez_app_free(&app);
     ez_log(EZ_LOG_INFO, "stopped");
-    return 0;
+    return exit_code;
+
+fail_listen:
+    close(lfd);
+    if (rfd >= 0)
+        close(rfd);
+fail_tls:
+    if (cfg.https && app.tls->stop)
+        app.tls->stop(app.tls_ctx);
+    ez_app_free(&app);
+    return 1;
 }
