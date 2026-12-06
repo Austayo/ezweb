@@ -1067,36 +1067,74 @@ static void test_key_isolation(void)
         CHECK(status_has(kp, "CapEff:\t0000000000000000"));
 }
 
+/* Whether this process may use CAP_DAC_READ_SEARCH: root on a host may, root in a container
+ * with Docker's default capabilities may not. */
+static bool have_read_search(void)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    unsigned long long prm = 0;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "CapPrm:\t%llx", &prm) == 1)
+            break;
+    if (f)
+        fclose(f);
+    return prm & (1ull << 2); /* CAP_DAC_READ_SEARCH */
+}
+
 /* Started as root with --user: everything runs as that user, and the key process keeps only the
- * right to read files that only root may read, so it can read a renewed key. */
+ * right to read files that only root may read, so it can read a renewed key. Without that right
+ * to keep, it runs with no capabilities, says so, and a renewed key only root may read is refused
+ * while the certificate it has stays in use. */
 static void test_as_root(void)
 {
     struct passwd *pw = getpwnam("nobody");
     CHECK(pw != NULL);
     if (!pw)
         return;
+    bool cap = have_read_search();
+    if (!cap)
+        printf("  (without CAP_DAC_READ_SEARCH, as in a container: checking the key process does without)\n");
     char uid[64];
     snprintf(uid, sizeof uid, "Uid:\t%u\t%u\t%u\t%u", (unsigned)pw->pw_uid, (unsigned)pw->pw_uid,
              (unsigned)pw->pw_uid, (unsigned)pw->pw_uid);
     int kp = key_pid(), wp = hello_with(NULL, NULL, 0, NULL);
     CHECK(kp > 0 && status_has(kp, uid));
-    CHECK(status_has(kp, "CapEff:\t0000000000000004")); /* CAP_DAC_READ_SEARCH alone */
-    CHECK(status_has(kp, "CapPrm:\t0000000000000004"));
+    if (cap) {
+        CHECK(status_has(kp, "CapEff:\t0000000000000004")); /* CAP_DAC_READ_SEARCH alone */
+        CHECK(status_has(kp, "CapPrm:\t0000000000000004"));
+        CHECK(!log_has("doesn't have CAP_DAC_READ_SEARCH"));
+    } else {
+        CHECK(status_has(kp, "CapEff:\t0000000000000000"));
+        CHECK(status_has(kp, "CapPrm:\t0000000000000000"));
+        CHECK(log_has("doesn't have CAP_DAC_READ_SEARCH"));
+    }
     CHECK(status_has(server_pid, uid) && status_has(server_pid, "CapEff:\t0000000000000000"));
     CHECK(wp > 0 && status_has(wp, uid) && status_has(wp, "CapEff:\t0000000000000000"));
 
     CHECK(copy_file(P.ec2, P.priv_cert) && copy_file(P.ec2_key, P.priv_key) && chmod(P.priv_key, 0600) == 0);
     kill(server_pid, SIGHUP);
     SSL_CTX *ctx = client_ctx(NULL);
-    long serial = -1;
-    for (int i = 0; i < 100 && serial != 30; i++) {
-        sleep_ms(50);
+    if (cap) {
+        long serial = -1;
+        for (int i = 0; i < 100 && serial != 30; i++) {
+            sleep_ms(50);
+            tconn t;
+            if (tls_open(&t, ctx, NULL))
+                serial = peer_serial(&t);
+            tls_close(&t);
+        }
+        CHECK(serial == 30);
+    } else {
+        for (int i = 0; i < 100 && !log_has("keeping the certificate already loaded"); i++)
+            sleep_ms(50);
+        CHECK(log_has("keeping the certificate already loaded"));
+        CHECK(log_has("so the file has to be readable by nobody"));
+        sleep_ms(300);
         tconn t;
-        if (tls_open(&t, ctx, NULL))
-            serial = peer_serial(&t);
+        CHECK(tls_open(&t, ctx, NULL) && peer_serial(&t) == 10 && hello_pid(&t) > 0);
         tls_close(&t);
     }
-    CHECK(serial == 30);
     SSL_CTX_free(ctx);
 }
 

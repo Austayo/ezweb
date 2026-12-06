@@ -4,7 +4,9 @@
  * chain and the key (as root, if the server was started as root) and checks that they belong
  * together. Then it:
  *   - switches to --user as well, keeping a single capability, CAP_DAC_READ_SEARCH, so that on
- *     SIGHUP it can read a renewed key that only root may read;
+ *     SIGHUP it can read a renewed key that only root may read. Where it doesn't have that
+ *     capability to keep (Docker leaves it out of a container's default set), it carries on with
+ *     none and says so: reloads then need files that user can read;
  *   - dies with the master (PR_SET_PDEATHSIG);
  *   - sandboxes itself with ez_sandbox_helper(): no writing, no new processes, no network, files
  *     readable only in the certificate's and key's folders, and few system calls;
@@ -52,6 +54,7 @@ static struct {
     unsigned gen[2];
     unsigned next_gen;
     unsigned nchannels;
+    const char *user_no_cap; /* switched to this user without CAP_DAC_READ_SEARCH */
 } K;
 
 static int no_password(char *buf, int size, int rwflag, void *u)
@@ -67,7 +70,13 @@ static char *read_file(const char *path, size_t max, size_t *len, char *err, siz
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) {
-        snprintf(err, errlen, "can't open %s: %s", path, strerror(errno));
+        if (errno == EACCES && K.user_no_cap)
+            snprintf(err, errlen,
+                     "can't open %s: %s (the key process runs as %s without CAP_DAC_READ_SEARCH, so the "
+                     "file has to be readable by %s)",
+                     path, strerror(errno), K.user_no_cap, K.user_no_cap);
+        else
+            snprintf(err, errlen, "can't open %s: %s", path, strerror(errno));
         return NULL;
     }
     size_t cap = 8192, n = 0;
@@ -209,7 +218,8 @@ done:
     return rc;
 }
 
-/* From root to user, keeping only the right to read any file (for the key, on SIGHUP). */
+/* From root to user, keeping only the right to read any file (for the key, on SIGHUP), or no
+ * capabilities at all where that one isn't there to keep. */
 static int switch_user(const char *user, char *err, size_t errlen)
 {
     struct passwd *pw = getpwnam(user);
@@ -217,19 +227,36 @@ static int switch_user(const char *user, char *err, size_t errlen)
         snprintf(err, errlen, "no such user: %s", user);
         return -1;
     }
+    struct __user_cap_header_struct hdr = { .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0 };
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+    memset(data, 0, sizeof data);
+    if (syscall(SYS_capget, &hdr, data) != 0) {
+        snprintf(err, errlen, "can't read the key process's capabilities: %s", strerror(errno));
+        return -1;
+    }
+    bool keep = data[CAP_TO_INDEX(CAP_DAC_READ_SEARCH)].permitted & CAP_TO_MASK(CAP_DAC_READ_SEARCH);
     if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 || setgroups(0, NULL) != 0 || setgid(pw->pw_gid) != 0 ||
         setuid(pw->pw_uid) != 0) {
         snprintf(err, errlen, "can't switch the key process to %s: %s", user, strerror(errno));
         return -1;
     }
-    struct __user_cap_header_struct hdr = { .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0 };
-    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
     memset(data, 0, sizeof data);
-    data[CAP_TO_INDEX(CAP_DAC_READ_SEARCH)].permitted = CAP_TO_MASK(CAP_DAC_READ_SEARCH);
-    data[CAP_TO_INDEX(CAP_DAC_READ_SEARCH)].effective = CAP_TO_MASK(CAP_DAC_READ_SEARCH);
+    if (keep) {
+        data[CAP_TO_INDEX(CAP_DAC_READ_SEARCH)].permitted = CAP_TO_MASK(CAP_DAC_READ_SEARCH);
+        data[CAP_TO_INDEX(CAP_DAC_READ_SEARCH)].effective = CAP_TO_MASK(CAP_DAC_READ_SEARCH);
+    }
     if (syscall(SYS_capset, &hdr, data) != 0) {
-        snprintf(err, errlen, "can't keep the key process's read capability: %s", strerror(errno));
+        snprintf(err, errlen, "can't set the key process's capabilities: %s", strerror(errno));
         return -1;
+    }
+    if (!keep) {
+        K.user_no_cap = user;
+        ez_log(EZ_LOG_WARN,
+               "HTTPS: this server doesn't have CAP_DAC_READ_SEARCH (a container's default set leaves it "
+               "out), so the key process runs as %s with no capabilities; to reload a renewed key, the "
+               "certificate and key files must be readable by %s, or the capability granted "
+               "(docker run --cap-add DAC_READ_SEARCH)",
+               user, user);
     }
     prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
     if (pw->pw_uid != 0 && setuid(0) == 0) {
@@ -424,20 +451,28 @@ static _Noreturn void serve(int ctl)
 
 /* The folders the key process may read after sandboxing itself: where each file is named, and
  * where its symlinks lead (certbot's live/ links point into archive/). */
+/* Adds dir to the folders Landlock lets the key process read, if it can open it at all. One it
+ * can't open (switched to --user without CAP_DAC_READ_SEARCH, under certbot's root-only live/) is
+ * left out: no file in it could be read through that path anyway, and the sandbox would refuse a
+ * folder it can't open. */
+static void add_dir(const char *dir, char dirs[][PATH_MAX], const char **list, int *n)
+{
+    int fd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    close(fd);
+    snprintf(dirs[*n], PATH_MAX, "%s", dir);
+    list[*n] = dirs[*n];
+    (*n)++;
+}
+
 static void add_dirs(const char *path, char dirs[][PATH_MAX], const char **list, int *n)
 {
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof tmp, "%s", path);
-    snprintf(dirs[*n], PATH_MAX, "%s", dirname(tmp));
-    list[*n] = dirs[*n];
-    (*n)++;
-    if (realpath(path, tmp)) {
-        char resolved[PATH_MAX];
-        snprintf(resolved, sizeof resolved, "%s", dirname(tmp));
-        snprintf(dirs[*n], PATH_MAX, "%s", resolved);
-        list[*n] = dirs[*n];
-        (*n)++;
-    }
+    add_dir(dirname(tmp), dirs, list, n);
+    if (realpath(path, tmp))
+        add_dir(dirname(tmp), dirs, list, n);
 }
 
 static _Noreturn void key_main(int ctl, const char *user, pid_t master)

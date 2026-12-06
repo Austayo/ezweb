@@ -36,14 +36,15 @@ jobs:
         working-directory: ${{ matrix.dir }}
     steps:
       # The optional packages are all installed so nothing is skipped: libsqlite3-dev for ez_sqlite
-      # and ez_sqlc, libsodium-dev for ez_password, pkg-config and libllhttp-dev for the parser
-      # benchmark.
+      # and ez_sqlc, libsodium-dev for ez_password, libssl-dev for ez_tls, pkg-config and
+      # libllhttp-dev for the parser benchmark. The tests run as root here, with Docker's default
+      # capabilities, so the tls suite checks that --user works without CAP_DAC_READ_SEARCH.
       - name: Install build tools
         working-directory: /
         run: |
           apt-get update
           apt-get install -y build-essential cmake ninja-build clang python3 \
-            libsqlite3-dev libsodium-dev pkg-config libllhttp-dev
+            libsqlite3-dev libsodium-dev libssl-dev pkg-config libllhttp-dev
 
       - uses: actions/checkout@v7
         with:
