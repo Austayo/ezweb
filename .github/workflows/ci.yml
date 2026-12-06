@@ -15,7 +15,12 @@ jobs:
     # add_subdirectory(), so each gets its own configure, build and test.
     name: ${{ matrix.dir == '.' && 'framework' || matrix.dir }} (${{ matrix.preset }})
     runs-on: ubuntu-latest
-    container: debian:trixie
+    container:
+      image: debian:trixie
+      # Docker puts every container under its own seccomp filter, which would leave the sandbox
+      # test nothing to tell apart: with --no-sandbox the workers would still be filtered, and
+      # refuse unshare(). Starting unfiltered, as on a real host, tests ezweb's own filter.
+      options: --security-opt seccomp=unconfined
     strategy:
       fail-fast: false
       matrix:
