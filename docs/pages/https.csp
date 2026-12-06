@@ -102,7 +102,7 @@ sudo systemctl restart myapp</code></pre>
 <p>When the kernel's <code>tls</code> module is loaded, OpenSSL hands the encryption to the kernel once the handshake is done. Static files are then sent straight from the page cache with <code>sendfile</code>, encrypted by the kernel on the way, as they are without HTTPS, instead of being read into the worker and encrypted there.</p>
 <pre><code>sudo modprobe tls                                  <span class="c"># now</span>
 echo tls | sudo tee /etc/modules-load.d/tls.conf   <span class="c"># and at every boot</span></code></pre>
-<p>The startup log says whether it's available. Without it everything works the same, with a little more work in the worker for big files. Kernel TLS hasn't been tried yet; see <a href="/roadmap#tested">Roadmap</a>.</p>
+<p>The startup log says whether it's available, and at <code>--log-level debug</code> each connection's line ends with <code>kernel TLS</code> when it is in use. The kernel handles AES-GCM and ChaCha20-Poly1305 for TLS 1.2 and 1.3. Without the module everything works the same, with a little more work in the worker for big files.</p>
 
 <h2 id="proxy">Behind a proxy instead</h2>
 <p>A reverse proxy such as Caddy or nginx can still handle HTTPS in front of ezweb. Start ezweb with <code>--bind 127.0.0.1 --trust-proxy</code>, and have the proxy send <code>X-Forwarded-Proto</code> so that cookies get <code>Secure</code> (see <a href="/security#proxy">Security</a>).</p>

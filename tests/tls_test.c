@@ -1055,9 +1055,12 @@ static void test_key_isolation(void)
     }
 
     /* The key process itself can't be read, even by its own user, and is locked down: a seccomp
-     * filter, no new privileges, and (not started as root) no capabilities. */
+     * filter, no new privileges, and (not started as root) no capabilities. Root can read any
+     * process's memory (CAP_SYS_PTRACE), so the first check means something only for others. */
     int kp = key_pid();
-    CHECK(kp > 0 && scan_memory(kp, &found) < 0);
+    CHECK(kp > 0);
+    if (geteuid() != 0)
+        CHECK(scan_memory(kp, &found) < 0);
     CHECK(status_has(kp, "Seccomp:\t2"));
     CHECK(status_has(kp, "NoNewPrivs:\t1"));
     if (geteuid() != 0)
