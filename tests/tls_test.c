@@ -1110,6 +1110,41 @@ static bool have_read_search(void)
     return prm & (1ull << 2); /* CAP_DAC_READ_SEARCH */
 }
 
+/* LeakSanitizer looks for leaks at exit by tracing its own process. After a switch of user the
+ * kernel leaves a process non-dumpable, which forbids that; the sanitizer makes it dumpable again
+ * when fs.suid_dumpable is 0, but not when it is 2 (dumpable by root only: Ubuntu's setting, and
+ * so GitHub's runners'), and its check then fails with a fatal error. So where it is 2, the
+ * server started with --user runs without the leak check. Every other server keeps it, and runs
+ * the same code but for the switch. Returns ASAN_OPTIONS as it was, to hand to asan_restore(). */
+static char *asan_no_leaks_after_switch(void)
+{
+    FILE *f = fopen("/proc/sys/fs/suid_dumpable", "r");
+    int mode = 0;
+    if (f) {
+        if (fscanf(f, "%d", &mode) != 1)
+            mode = 0;
+        fclose(f);
+    }
+    const char *was = getenv("ASAN_OPTIONS");
+    char *saved = strdup(was ? was : "");
+    if (mode == 2) {
+        printf("  (fs.suid_dumpable is 2: the server started with --user runs without LeakSanitizer)\n");
+        char opts[1024];
+        snprintf(opts, sizeof opts, "%s%sdetect_leaks=0", was ? was : "", was && *was ? ":" : "");
+        setenv("ASAN_OPTIONS", opts, 1);
+    }
+    return saved;
+}
+
+static void asan_restore(char *saved)
+{
+    if (saved && *saved)
+        setenv("ASAN_OPTIONS", saved, 1);
+    else
+        unsetenv("ASAN_OPTIONS");
+    free(saved);
+}
+
 /* Started as root with --user: everything runs as that user, and the key process keeps only the
  * right to read files that only root may read, so it can read a renewed key. Without that right
  * to keep, it runs with no capabilities, says so, and a renewed key only root may read is refused
@@ -1405,8 +1440,11 @@ int main(int argc, char **argv)
 
     if (geteuid() == 0) {
         const char *as_nobody[] = { "--user", "nobody", NULL };
-        if (mkdir(P.priv, 0700) == 0 && copy_file(P.ec, P.priv_cert) && copy_file(P.ec_key, P.priv_key) &&
-            chmod(P.priv_key, 0600) == 0 && start(P.priv_cert, P.priv_key, "2", as_nobody)) {
+        char *asan = asan_no_leaks_after_switch();
+        bool up = mkdir(P.priv, 0700) == 0 && copy_file(P.ec, P.priv_cert) && copy_file(P.ec_key, P.priv_key) &&
+                  chmod(P.priv_key, 0600) == 0 && start(P.priv_cert, P.priv_key, "2", as_nobody);
+        asan_restore(asan);
+        if (up) {
             RUN(test_as_root);
             CHECK(stopped());
         } else {
