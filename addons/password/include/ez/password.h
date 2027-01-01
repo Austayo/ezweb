@@ -33,6 +33,11 @@ int ez_password_hash(const char *password, char out[EZ_PASSWORD_HASH_MAX]);
  * as long as a real check and returns false, so response times don't reveal which names exist. */
 bool ez_password_verify(const char *hash, const char *password);
 
+/* The same, telling a wrong password from a check that couldn't be made: 1 when it matches, 0 when it
+ * doesn't, -1 when there was no memory, or too many others were waiting for longer than 15 seconds.
+ * Say "try again" for that, not "wrong password". */
+int ez_password_check(const char *hash, const char *password);
+
 /* True when hash was made with different settings than the current ones (or isn't a hash this add-on
  * can check). Rehash the password after a successful sign-in when it is. */
 bool ez_password_needs_rehash(const char *hash);

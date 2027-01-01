@@ -10,6 +10,7 @@
 #include <ez/ez.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sodium.h>
 #include <stdatomic.h>
@@ -17,7 +18,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
+
+#define WAIT_MS 15000 /* for a place: past that, whoever asked has given up */
 
 _Static_assert(EZ_PASSWORD_HASH_MAX >= crypto_pwhash_STRBYTES, "hash buffer too small");
 
@@ -106,21 +110,44 @@ static void *work(void *arg)
     return NULL;
 }
 
+static long long now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* A place among those running: 0, or -1 when it's been too long or something's wrong. */
+static int take_place(int sem)
+{
+    /* Each that waits does so on a descriptor of its own: epoll won't take one it's watching already,
+     * so of several waiting at once only the first could. */
+    int mine = -1, rc = -1;
+    const long long until = now_ms() + WAIT_MS;
+    for (;;) {
+        uint64_t v;
+        if (read(sem, &v, sizeof v) == (ssize_t)sizeof v) {
+            rc = 0;
+            break;
+        }
+        if (errno == EINTR)
+            continue;
+        const long long left = until - now_ms();
+        if (errno != EAGAIN || left <= 0 || (mine < 0 && (mine = fcntl(sem, F_DUPFD_CLOEXEC, 0)) < 0) ||
+            ez_wait_fd(mine, EZ_IO_READ, (int)left) < 0)
+            break;
+    }
+    if (mine >= 0)
+        close(mine);
+    return rc;
+}
+
 /* Waits for a place, starts the thread and waits for it. Returns 0 with j->result set, or -1. */
 static int run(job *j)
 {
     int sem = semaphore();
-    if (sem < 0)
+    if (sem < 0 || take_place(sem) != 0)
         return -1;
-    for (;;) {
-        uint64_t v;
-        if (read(sem, &v, sizeof v) == (ssize_t)sizeof v)
-            break;
-        if (errno == EINTR)
-            continue;
-        if (errno != EAGAIN || ez_wait_fd(sem, EZ_IO_READ, -1) < 0)
-            return -1;
-    }
     j->sem = sem;
     j->done_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     pthread_attr_t attr;
@@ -183,18 +210,23 @@ int ez_password_hash(const char *password, char out[EZ_PASSWORD_HASH_MAX])
     return rc;
 }
 
-bool ez_password_verify(const char *hash, const char *password)
+int ez_password_check(const char *hash, const char *password)
 {
     bool known = hash && strlen(hash) < crypto_pwhash_STRBYTES;
     /* No such user (or a hash we can't read): hash the password instead, which costs the same. */
     job *j = job_new(password ? password : "", known);
     if (!j)
-        return false;
+        return -1;
     if (known)
         memcpy(j->hash, hash, strlen(hash) + 1);
-    bool ok = run(j) == 0 && known && j->result == 0;
+    int r = run(j) != 0 ? -1 : known && j->result == 0;
     job_release(j);
-    return ok;
+    return r;
+}
+
+bool ez_password_verify(const char *hash, const char *password)
+{
+    return ez_password_check(hash, password) == 1;
 }
 
 bool ez_password_needs_rehash(const char *hash)

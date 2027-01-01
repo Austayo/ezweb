@@ -17,6 +17,8 @@ static void test_hash_and_verify(void)
     CHECK(!ez_password_verify(h1, "correct horsE"));
     CHECK(!ez_password_verify(h1, ""));
     CHECK(!ez_password_verify("$argon2id$garbage", "correct horse"));
+    CHECK(ez_password_check(h1, "correct horse") == 1);
+    CHECK(ez_password_check(h1, "wrong") == 0 && ez_password_check(NULL, "wrong") == 0);
     CHECK(!ez_password_needs_rehash(h1));
 
     /* An unknown user takes about as long as a real check, and fails. */
@@ -64,6 +66,21 @@ static void test_server_keeps_serving(void)
     CHECK(fast * 4 < slow_ms);
 }
 
+/* Several at once in one worker, every one with the right password: each waits its turn. */
+static void test_several_at_once(void)
+{
+    enum { N = 6 };
+    client c[N];
+    for (int i = 0; i < N; i++)
+        CHECK(client_open(&c[i]) && client_send(&c[i], "GET /hash HTTP/1.1\r\nHost: t\r\n\r\n"));
+    for (int i = 0; i < N; i++) {
+        resp r;
+        CHECK(client_read(&c[i], &r, false) && r.status == 200 && r.body && strcmp(r.body, "match\n") == 0);
+        resp_free(&r);
+        client_close(&c[i]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -80,6 +97,7 @@ int main(int argc, char **argv)
                            (char *)"--workers", (char *)"1", (char *)"--quiet", NULL };
     if (start_server_args(args, "password-server.log")) {
         RUN(test_server_keeps_serving);
+        RUN(test_several_at_once);
         CHECK(stop_server(5000) == 0);
     } else {
         CHECK(!"the server didn't start; see password-server.log");

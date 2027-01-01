@@ -212,7 +212,7 @@
     <tr><td><code>&lt;ez/tls.h&gt;</code></td><td><code>ez_tls</code></td><td><code>ez_tls()</code> and <code>ez_tls_opts</code>, the HTTPS add-on. See <a href="/https">HTTPS</a>.</td></tr>
     <tr><td><code>&lt;ez/sqlite.h&gt;</code></td><td><code>ez_sqlite</code></td><td><code>ez_sqlite_driver()</code>, the SQLite add-on.</td></tr>
     <tr><td><code>&lt;ez/pg.h&gt;</code></td><td><code>ez_pg</code></td><td><code>ez_pg_driver()</code>, the PostgreSQL add-on.</td></tr>
-    <tr><td><code>&lt;ez/password.h&gt;</code></td><td><code>ez_password</code></td><td>Argon2id: <code>ez_password_hash</code>, <code>ez_password_verify</code>, <code>ez_password_needs_rehash</code>, <code>ez_password_set_cost</code>.</td></tr>
+    <tr><td><code>&lt;ez/password.h&gt;</code></td><td><code>ez_password</code></td><td>Argon2id: <code>ez_password_hash</code>, <code>ez_password_verify</code>, <code>ez_password_check</code>, <code>ez_password_needs_rehash</code>, <code>ez_password_set_cost</code>.</td></tr>
   </tbody>
 </table>
 <p>Every header has a comment on each declaration, and those comments are the full reference.</p>
