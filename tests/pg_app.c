@@ -47,6 +47,21 @@ static int echo_page(ez_req *req, ez_res *res, void *ctx)
     return ez_res_printf(res, " %lld\n", ez_rows_int(rows, 0, 1));
 }
 
+/* A transaction whose connection the server drops half way, in a handler that doesn't notice. */
+static int lost_tx_page(ez_req *req, ez_res *res, void *ctx)
+{
+    (void)ctx;
+    int begun = ez_db_begin(req, db);
+    long long one = ez_db_exec(req, db, "INSERT one", NULL, 0), gone = ez_db_exec(req, db, "FATAL", NULL, 0),
+              two = ez_db_exec(req, db, "INSERT two", NULL, 0);
+    int done = ez_db_commit(req, db);
+    /* Once it's been told so, the request can start again. */
+    int again = ez_db_begin(req, db);
+    long long three = ez_db_exec(req, db, "INSERT three", NULL, 0);
+    return ez_res_printf(res, "%d %lld %lld %lld %d, %d %lld %d\n", begun, one, gone, two, done, again, three,
+                         ez_db_commit(req, db));
+}
+
 typedef struct later {
     ez_defer *defer;
     ez_res *res;
@@ -101,6 +116,7 @@ static int setup(ez_app *app)
     if (ez_route(app, EZ_GET, "/fast", fast_page, NULL) != 0 ||
         ez_route(app, EZ_GET, "/sleep", sleep_page, NULL) != 0 ||
         ez_route(app, EZ_GET, "/cb-sleep", cb_sleep_page, NULL) != 0 ||
+        ez_route(app, EZ_GET, "/lost-tx", lost_tx_page, NULL) != 0 ||
         ez_route(app, EZ_GET, "/echo", echo_page, NULL) != 0)
         return -1;
     return 0;

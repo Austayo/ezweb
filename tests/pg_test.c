@@ -451,6 +451,7 @@ static void test_server_inline(void)
     CHECK(now_ms() - t0 < 200);
     CHECK(read_has(&a, "cb slept"));
     client_close(&a);
+    CHECK(page_has("/lost-tx", 200, "0 1 -1 -1 -1, 0 1 0"));
     CHECK(stop_server(5000) == 0);
 }
 
@@ -458,6 +459,7 @@ static void test_server_coroutine(void)
 {
     CHECK(start_app("coroutine"));
     CHECK(page_has("/echo?v=hi", 200, "echo hi 42"));
+    CHECK(page_has("/lost-tx", 200, "0 1 -1 -1 -1, 0 1 0"));
     client cs[3];
     uint64_t t0 = now_ms();
     for (int i = 0; i < 3; i++)
