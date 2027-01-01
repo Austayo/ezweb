@@ -168,7 +168,10 @@ static int static_handler(ez_req *req, ez_res *res, void *ctx)
     unsigned long long mtime_ns = (unsigned long long)st.st_mtim.tv_sec * 1000000000ull +
                                   (unsigned long long)st.st_mtim.tv_nsec;
     snprintf(etag, sizeof etag, "\"%llx-%llx\"", (unsigned long long)st.st_size, mtime_ns);
-    if (ez_res_header(res, "ETag", etag) != 0 || ez_res_header(res, "Cache-Control", "no-cache") != 0) {
+    /* A link with ?v= in it changes when the file does, so what it brought can be kept. */
+    bool kept = req->query.len > 2 && memcmp(req->query.ptr, "v=", 2) == 0;
+    if (ez_res_header(res, "ETag", etag) != 0 ||
+        ez_res_header(res, "Cache-Control", kept ? "public, max-age=31536000, immutable" : "no-cache") != 0) {
         close(fd);
         return -1;
     }

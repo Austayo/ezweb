@@ -88,8 +88,8 @@ const char *ez_sign_in_next(ez_req *req);
 /* Turns on CSRF protection. Every POST, PUT, PATCH and DELETE must carry a token from
  * ez_csrf_token(), in a form field named "_csrf" or an X-CSRF-Token header, and must not come from
  * another site (judged by the Origin and Sec-Fetch-Site headers browsers send); anything else gets
- * 403. Tokens are tied to a cookie (ez_csrf) and, when there is one, to the session, so they stop
- * working when the user signs in or out. Call it once, in setup. 0 or -1. */
+ * 403. Tokens are tied to a cookie (ez_csrf, set with the first token) and, when there is one, to the
+ * session, so they stop working when the user signs in or out. Call it once, in setup. 0 or -1. */
 int ez_csrf(ez_app *app);
 /* Leaves out prefix and the paths under it, for requests that prove themselves another way, such
  * as signed webhooks. At most 16. Returns 0 or -1. */
