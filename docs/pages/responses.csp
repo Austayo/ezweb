@@ -20,7 +20,7 @@ ez_res_header(res, "Cache-Control", "no-store");</code></pre>
   <li>The status defaults to 200 and <code>Content-Type</code> to <code>text/plain; charset=utf-8</code>. Pages set <code>text/html; charset=utf-8</code> unless you set something else first.</li>
   <li><code>Content-Type</code> and <code>Location</code> replace an earlier value. Other headers are added each time, so <code>Set-Cookie</code> can appear more than once.</li>
   <li><code>ez_res_header</code> refuses, returning -1: names that aren't valid header names; values with control characters (which is what stops header injection); and the headers the server manages itself, <code>Content-Length</code>, <code>Transfer-Encoding</code>, <code>Connection</code>, <code>Keep-Alive</code>, <code>Date</code> and <code>Upgrade</code>.</li>
-  <li>A response can carry up to 32 headers of its own.</li>
+  <li>A response can carry up to 96 headers of its own.</li>
 </ul>
 <p>Every response also gets <code>Date</code>, <code>Content-Length</code>, and three protective headers: <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code> and <code>Referrer-Policy: same-origin</code>. Add a <code>Content-Security-Policy</code> yourself, in <a href="/middleware#examples">middleware</a>, because only the app knows what its pages load.</p>
 

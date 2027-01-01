@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Transfer-Encoding: Chunked
+
+1;a=b;c="d"
+o
+01
+k
+000
+X-Trailer: gone
+

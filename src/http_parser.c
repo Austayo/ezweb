@@ -106,7 +106,7 @@ static inline int hex_digit(unsigned char c)
     return -1;
 }
 
-static size_t token_run(const unsigned char *p, size_t n)
+size_t ez_scan_token(const unsigned char *p, size_t n)
 {
     size_t i = 0;
     while (i < n && is_tchar(p[i]))
@@ -447,7 +447,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             break;
 
         case S_NAME:
-            n = token_run(p, avail);
+            n = ez_scan_token(p, avail);
             if (n) {
                 if (!keep(hp, p, n))
                     return hp->fail;
@@ -544,7 +544,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
 
         case S_EXT_NAME:
         case S_EXT_TOKEN:
-            n = token_run(p, avail);
+            n = ez_scan_token(p, avail);
             if (n) {
                 if (!discard(hp, n))
                     return hp->fail;
@@ -670,7 +670,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             break;
 
         case S_TRAILER_NAME:
-            n = token_run(p, avail);
+            n = ez_scan_token(p, avail);
             if (n) {
                 if (!discard(hp, n))
                     return hp->fail;

@@ -67,12 +67,14 @@ add_library(ez STATIC
   src/util.c
   src/scan.c
   src/http_parser.c
+  src/http_response.c
   src/request.c
   src/response.c
   src/router.c
   src/static.c
   src/view.c
   src/pipeline.c
+  src/proxy.c
   src/coro.c
   src/crypto.c
   src/db.c
@@ -140,7 +142,13 @@ if(EZ_FUZZ)
   target_include_directories(fuzz_ws PRIVATE src)
   target_link_libraries(fuzz_ws PRIVATE ez ez_flags)
   target_link_options(fuzz_ws PRIVATE -fsanitize=fuzzer)
+  add_executable(fuzz_response fuzz/fuzz_response.c)
+  target_include_directories(fuzz_response PRIVATE src)
+  target_link_libraries(fuzz_response PRIVATE ez ez_flags)
+  target_link_options(fuzz_response PRIVATE -fsanitize=fuzzer)
   if(LLHTTP_FOUND)
+    target_link_libraries(fuzz_response PRIVATE PkgConfig::LLHTTP)
+    target_compile_definitions(fuzz_response PRIVATE EZ_HAVE_LLHTTP)
     add_executable(fuzz_diff fuzz/fuzz_diff.c fuzz/ref_llhttp.c)
     target_include_directories(fuzz_diff PRIVATE src)
     target_link_libraries(fuzz_diff PRIVATE ez ez_flags PkgConfig::LLHTTP)
@@ -220,6 +228,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_stream_test PRIVATE ez_flags)
   add_test(NAME stream COMMAND ez_stream_test $<TARGET_FILE:ez_stream_app>)
   set_tests_properties(stream PROPERTIES TIMEOUT 120)
+
+  # The reverse proxy, with an app behind it that does all it shouldn't.
+  add_executable(ez_proxy_app tests/proxy_app.c)
+  target_link_libraries(ez_proxy_app PRIVATE ez ez_flags)
+  add_executable(ez_proxy_test tests/proxy_test.c)
+  target_link_libraries(ez_proxy_test PRIVATE ez_flags)
+  add_test(NAME proxy COMMAND ez_proxy_test $<TARGET_FILE:ez_proxy_app>)
+  set_tests_properties(proxy PROPERTIES TIMEOUT 120)
 
   # The database layer, with SQLite: in one process, then through a server in every run mode.
   if(TARGET ez_sqlite)

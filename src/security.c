@@ -176,26 +176,6 @@ static bool decode_token(ez_str s, uint8_t out[32])
     return true;
 }
 
-/* True when the request's path is prefix or under it, comparing decoded segments as routing does. */
-static bool under(const ez_req *req, const char *prefix)
-{
-    const char *p = prefix + 1;
-    size_t i = 0;
-    while (*p) {
-        const char *slash = strchr(p, '/');
-        size_t n = slash ? (size_t)(slash - p) : strlen(p);
-        if (n > 0) {
-            if (i >= req->nseg || req->seg[i].len != n || memcmp(req->seg[i].ptr, p, n) != 0)
-                return false;
-            i++;
-        }
-        if (!slash)
-            break;
-        p = slash + 1;
-    }
-    return true;
-}
-
 static char *dup_or_null(const char *s, bool *failed)
 {
     if (!s)
@@ -661,7 +641,7 @@ static int session_middleware(ez_req *req, ez_res *res, ez_next *next, void *ctx
     const struct ez_security *sec = ctx;
     for (size_t i = 0; i < sec->nprotect; i++) {
         const rule *ru = &sec->protect[i];
-        if (!under(req, ru->prefix))
+        if (!ez_req_under(req, ru->prefix))
             continue;
         if (!ez_user(req)) {
             if ((req->method == EZ_GET || req->method == EZ_HEAD) && ru->sign_in)
@@ -710,6 +690,12 @@ const char *ez_sign_in_next(ez_req *req)
 }
 
 /* ---- CSRF ---- */
+
+bool ez_security_cookie(const ez_app *app, ez_str name)
+{
+    const struct ez_security *sec = app->sec;
+    return sec && ((sec->cookie[0] && ez_str_eq_cstr(name, sec->cookie)) || ez_str_eq_cstr(name, CSRF_COOKIE));
+}
 
 static void csrf_mac(const struct ez_security *sec, const uint8_t secret[32], const uint8_t *sid,
                      const uint8_t nonce[16], uint8_t out[EZ_SHA256_LEN])
@@ -768,9 +754,9 @@ static int csrf_middleware(ez_req *req, ez_res *res, ez_next *next, void *ctx)
     r->csrf_ready = had;
     bool unsafe = req->method != EZ_GET && req->method != EZ_HEAD && req->method != EZ_OPTIONS;
     if (unsafe) {
-        bool skipped = false;
+        bool skipped = req->proxied; /* the app behind has its own way */
         for (size_t i = 0; i < sec->nskip && !skipped; i++)
-            skipped = under(req, sec->skip[i]);
+            skipped = ez_req_under(req, sec->skip[i]);
         const char *why = skipped ? NULL : csrf_problem(req, sec, r, had);
         if (why) {
             ez_log(EZ_LOG_DEBUG, "refused %.*s: %s", (int)req->method_name.len, req->method_name.ptr, why);

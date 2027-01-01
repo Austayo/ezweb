@@ -64,6 +64,7 @@ int ez_tls_driver_set(ez_app *app, const ez_tls_driver *drv, void *ctx)
 void ez_app_free(ez_app *app)
 {
     ez_db_free_all(app);
+    ez_proxy_free(app);
     ez_security_free(app);
     ez_sandbox_free(app);
     ez_router_free(&app->router);

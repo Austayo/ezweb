@@ -12,7 +12,7 @@
 #include <sys/types.h>
 
 #define EZ_MAX_HEADERS     64
-#define EZ_MAX_RES_HEADERS 32
+#define EZ_MAX_RES_HEADERS 96 /* as many as the app behind a proxy may send, and some of our own */
 #define EZ_MAX_PARAMS      16
 #define EZ_MAX_SEGMENTS    32
 #define EZ_MAX_MOUNTS      16
@@ -107,6 +107,8 @@ size_t ez_scan_target(const unsigned char *p, size_t n);
 /* How many bytes at the start of p may appear in a header value: tab, space, visible ASCII and
  * bytes from 0x80 up. It stops at CR, LF, NUL, DEL and every other control character. */
 size_t ez_scan_value(const unsigned char *p, size_t n);
+/* How many bytes at the start of p are what header names and methods are made of. */
+size_t ez_scan_token(const unsigned char *p, size_t n);
 /* How many bytes at the start of p HTML escaping leaves alone: all but & < > " and '. */
 size_t ez_scan_html(const unsigned char *p, size_t n);
 /* The same in plain C, always built, so tests can check the vector versions against them. */
@@ -173,6 +175,48 @@ bool ez_http_parser_request(ez_http_parser *hp, ez_req *req);
 void ez_http_parser_next(ez_http_parser *hp);
 bool ez_http_parser_is_upgrade(const ez_http_parser *hp);
 
+/* ---- HTTP/1.x response parsing, for the reverse proxy (http_response.c) ---- */
+typedef enum ez_response_event {
+    EZ_RESPONSE_MORE = 0, /* took everything; needs more */
+    EZ_RESPONSE_INTERIM,  /* a 1xx came and went: the real one follows */
+    EZ_RESPONSE_HEAD,     /* the status and headers are there */
+    EZ_RESPONSE_BODY,     /* a piece of the body */
+    EZ_RESPONSE_DONE,     /* the whole response has been read */
+    EZ_RESPONSE_BAD       /* why says what's wrong with it */
+} ez_response_event;
+
+typedef struct ez_response_parser {
+    ez_buf head;        /* the status line and headers, when they come in pieces */
+    const char *why;    /* why it was refused */
+    bool head_request;  /* it answers HEAD: no body, whatever its headers say */
+    bool started;       /* something has arrived */
+    unsigned interim;   /* 1xx responses so far */
+    /* From state up to headers is about one response, and is cleared for the next. */
+    int state;
+    int status;
+    unsigned minor;
+    bool has_length, chunked, no_body;
+    bool close, keep_alive; /* said in Connection */
+    bool cr, colon;
+    unsigned digits;
+    int ext;            /* where in a chunk's extensions */
+    long long length;   /* its Content-Length */
+    long long left;     /* to come, of that or of this chunk */
+    size_t extra, line;
+    size_t nheaders;
+    char tok[20];       /* the name of the trailer being read */
+    ez_header headers[EZ_MAX_HEADERS]; /* until the next call: they may be in the caller's buffer */
+} ez_response_parser;
+
+void ez_response_init(ez_response_parser *rp, size_t max_head);
+void ez_response_free(ez_response_parser *rp);
+/* Gets ready for the next response on a connection, or the first. */
+void ez_response_next(ez_response_parser *rp, bool head_request);
+ez_response_event ez_response_feed(ez_response_parser *rp, const char *p, size_t n, size_t *used, ez_str *piece);
+bool ez_response_closed(ez_response_parser *rp);
+/* Another request can go over the same connection. */
+bool ez_response_reusable(const ez_response_parser *rp);
+
 /* ---- Coroutines (coro.c) ---- */
 typedef struct ez_coro ez_coro;
 typedef void (*ez_coro_fn)(void *arg);
@@ -224,6 +268,7 @@ struct ez_req {
     size_t non_end;
     const char *peer;         /* the client's address, as text */
     bool trust_proxy;         /* --trust-proxy */
+    bool proxied;             /* no route matched: it goes to the app behind (proxy.c) */
     bool https;               /* it came over TLS */
     struct ez_sec_req *sec;   /* session and CSRF state (security.c), made when first needed */
 };
@@ -231,6 +276,11 @@ struct ez_req {
 /* True when origin (an Origin header: "scheme://host[:port]") names the host the request was sent
  * to: its Host header, or X-Forwarded-Host from a trusted proxy (--trust-proxy). */
 bool ez_req_same_origin(const ez_req *req, ez_str origin);
+
+/* The host the visitor asked for: Host, or X-Forwarded-Host from a trusted proxy. */
+ez_str ez_req_outer_host(const ez_req *req);
+/* True when the request's path is prefix or under it, comparing decoded segments as routing does. */
+bool ez_req_under(const ez_req *req, const char *prefix);
 
 /* Runs and forgets the request's ez_req_on_end() functions, newest first. */
 void ez_req_run_on_end(ez_req *req);
@@ -255,6 +305,7 @@ struct ez_res {
     bool upgrade;    /* a 101 switching the connection to WebSocket (ez_ws_accept) */
     bool stream;     /* the body follows in pieces (ez_res_stream) */
     long long stream_length; /* how long it will be, or -1 */
+    bool as_is;      /* from the app behind a proxy: without the headers ezweb adds to its own */
     bool https;      /* answering a request that came over HTTPS: cookies get Secure */
     ez_arena *arena;
 };
@@ -302,6 +353,18 @@ typedef struct ez_static_mount {
     int dirfd;
 } ez_static_mount;
 
+/* ---- Reverse proxy (proxy.c) ---- */
+typedef struct ez_proxy_mount ez_proxy_mount;
+/* Where a request no route matches goes, or NULL. */
+ez_proxy_mount *ez_proxy_match(const ez_app *app, const ez_req *req);
+/* The handler for those; ctx is the mount. */
+int ez_proxy_handle(ez_req *req, ez_res *res, void *ctx);
+void ez_proxy_tick(const ez_app *app, uint64_t now); /* timeouts */
+void ez_proxy_free(ez_app *app);
+/* Whether a visitor's header stays behind: 0 no, 1 because ezweb vouches for it, 2 because it's about
+ * their connection. */
+int ez_proxy_drops_header(ez_str name, const char *user_header);
+
 /* ---- Application ---- */
 struct ez_app {
     ez_router router;
@@ -317,6 +380,7 @@ struct ez_app {
     ez_run_mode run_mode;
     size_t stack_size; /* per request, in coroutine mode */
     struct ez_db *dbs; /* from ez_db_add() */
+    ez_proxy_mount *proxies; /* from ez_proxy() */
     struct ez_security *sec; /* sessions, CSRF, rate limits (security.c) */
     struct ez_sandbox *sandbox; /* ez_sandbox() and ez_sandbox_allow() (sandbox.c) */
     const ez_tls_driver *tls; /* from ez_tls_driver_set() */
@@ -327,6 +391,8 @@ struct ez_app {
 void ez_app_free(ez_app *app);
 /* Frees what ez_sessions(), ez_csrf() and ez_rate_new() set up, shared memory included. */
 void ez_security_free(ez_app *app);
+/* Whether a cookie is one of ezweb's own: the session's or the CSRF one. */
+bool ez_security_cookie(const ez_app *app, ez_str name);
 /* Sandbox (sandbox.c). Apply runs in each worker before it serves anything: 0 when applied (or
  * not asked for), -1 when it couldn't be and the worker must not start. Report logs, in the
  * master, what workers will get. */

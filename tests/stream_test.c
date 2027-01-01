@@ -230,13 +230,16 @@ static void test_no_body(void)
     }
     CHECK(ask(&c, "HEAD", "/gen?n=1000&known=1", 1) && read_head(&c, &r) && hdr_is(&r, "Content-Length", "1000"));
     resp_free(&r);
+    CHECK(ask(&c, "HEAD", "/odd?what=8&known=1", 1) && read_head(&c, &r) && r.status == 200);
+    CHECK(hdr_is(&r, "Content-Length", "12345"));
+    resp_free(&r);
     CHECK(ask(&c, "GET", "/odd?what=7", 1) && read_head(&c, &r) && r.status == 204);
     CHECK(!hdr(&r, "Transfer-Encoding") && !hdr(&r, "Content-Length"));
     resp_free(&r);
     CHECK(ask(&c, "GET", "/fast", 1) && client_read(&c, &r, false) && body_has(&r, "fast") && c.len == 0);
     resp_free(&r);
     client_close(&c);
-    CHECK(ended(before, 5, 0, 1000));
+    CHECK(ended(before, 6, 0, 1000));
 }
 
 static void test_pipelined(void)
