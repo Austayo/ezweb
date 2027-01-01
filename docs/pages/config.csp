@@ -20,6 +20,7 @@
     <tr><td><code>--request-memory N</code></td><td>1m</td><td>Memory one request may use: <code>ez_req_alloc</code>, query results and everything else the request holds. A request that runs out gets an error (a query fails, an allocation returns <code>NULL</code>) rather than taking the worker down.</td></tr>
     <tr><td><code>--header-timeout MS</code></td><td>10000</td><td>Time a client has to send a request's headers.</td></tr>
     <tr><td><code>--keepalive-timeout MS</code></td><td>5000</td><td>How long an idle keep-alive connection stays open.</td></tr>
+    <tr><td><code>--write-timeout MS</code></td><td>30000</td><td>How long a client may take nothing of what's being sent to it, before it's cut off. However slow it is, one that keeps taking some is fine.</td></tr>
     <tr><td><code>--drain-timeout MS</code></td><td>10000</td><td>Time workers get to finish their requests when stopping or restarting.</td></tr>
     <tr><td><code>--trust-proxy</code></td><td>off</td><td>Behind a reverse proxy on the same machine: for connections from a loopback address, take the client's address from the last <code>X-Forwarded-For</code> header (see <a href="/security#proxy">Security</a>).</td></tr>
     <tr><td><code>--dev</code></td><td>off</td><td>Development: restart when the program is rebuilt, reload pages in the browser, debug logging, and bind <code>127.0.0.1</code> unless <code>--bind</code> is given. See <a href="/dev">Dev mode</a>.</td></tr>
@@ -36,7 +37,6 @@
   <thead><tr><th>Limit</th><th>Value</th></tr></thead>
   <tbody>
     <tr><td>Time to receive the body</td><td>30 s</td></tr>
-    <tr><td>Time to write the response</td><td>30 s</td></tr>
     <tr><td>Response body built in memory (files sent from a static directory aren't counted)</td><td>16 MiB</td></tr>
     <tr><td>Requests on one connection before it is closed</td><td>1,000</td></tr>
     <tr><td>A WebSocket message to the server</td><td>the same as <code>--max-body-bytes</code></td></tr>

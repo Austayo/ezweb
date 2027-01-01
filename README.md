@@ -54,7 +54,8 @@ complete example app.
   its own.
 - **Reverse proxy** (`<ez/proxy.h>`): requests ezweb has no route for go to an app behind it, so that
   one can move across a page at a time. Answers of any size at the visitor's pace, connections used
-  again, forms never sent twice, and a strict response parser of its own, fuzzed against llhttp.
+  again, forms never sent twice, WebSockets passed through, and a strict response parser of its own,
+  fuzzed against llhttp.
 - **HTTPS** (the `ez_tls` add-on, OpenSSL 3): TLS 1.2 and 1.3 with AEAD ciphers only. The
   private key stays in a small sandboxed process that signs handshakes for the workers, so a
   bug in a worker can't leak it. AES-GCM comes first on processors with AES instructions,
@@ -257,7 +258,7 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
 ## Tests
 
-`ctest` runs nineteen suites (fewer when optional software is missing). The first three:
+`ctest` runs twenty suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
   - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
@@ -293,7 +294,7 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
 The others each start a real server where they can: **async** (the run modes), **stream**
 (responses in pieces, and clients that stall or vanish), **proxy** (the reverse proxy, with an app
-behind it that does all it shouldn't), **db_unit** and
+behind it that does all it shouldn't), **proxy_ws** (the websocket suite through it), **db_unit** and
 **db** (the database layer with SQLite), **queries** and **sqlc** (generated query code, and
 `ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
 the protocol), **pg_real** (the same add-on against a real PostgreSQL, which the test starts for
@@ -385,7 +386,7 @@ tests/, fuzz/, bench/  tests, fuzzing and the parser benchmark
    in a separate, sandboxed process, using AES-GCM where the processor has AES instructions and
    ChaCha20-Poly1305 where it doesn't (the Raspberry Pi 4).
 5. **Extensibility**: WebSockets, dev-mode reloading and the reverse proxy are built. Still to come:
-   WebSockets through the proxy, and WebAssembly plugins (WAMR).
+   WebAssembly plugins (WAMR).
 6. **Postgres**: the driver is built. Still to come: a benchmark against an equivalent ASP.NET
    Core app on a Cortex-A72.
 

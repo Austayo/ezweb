@@ -102,6 +102,8 @@ void ez_ws_free(ez_ws *ws)
 {
     if (!ws)
         return;
+    if (ws->raw && !ws->read_done)
+        ws->raw->over(ws);
     ez_buf_free(&ws->msg);
     ez_buf_free(&ws->out);
     free(ws);
@@ -140,6 +142,28 @@ const char *ez_ws_protocol(const ez_ws *ws)
 
 /* ---- Writing frames ---- */
 
+/* Drops what's been sent, so that the limit counts what's still queued. */
+static void drop_sent(ez_ws *ws)
+{
+    if (ws->out_off > 0 && ws->out_off == ws->out.len) {
+        ez_buf_reset(&ws->out);
+        ws->out_off = 0;
+    } else if (ws->out_off > 65536 && ws->out_off * 2 > ws->out.len) {
+        memmove(ws->out.data, ws->out.data + ws->out_off, ws->out.len - ws->out_off);
+        ws->out.len -= ws->out_off;
+        ws->out_off = 0;
+    }
+}
+
+int ez_ws_queue_raw(ez_ws *ws, const void *data, size_t len)
+{
+    drop_sent(ws);
+    if (ez_buf_append(&ws->out, data, len) != 0)
+        return -1;
+    ez_worker_ws_wake(ws);
+    return 0;
+}
+
 static int queue_frame(ez_ws *ws, uint8_t first, const void *data, size_t len)
 {
     uint8_t h[10];
@@ -158,16 +182,8 @@ static int queue_frame(ez_ws *ws, uint8_t first, const void *data, size_t len)
             h[2 + i] = (uint8_t)((uint64_t)len >> (56 - 8 * i));
         hl = 10;
     }
-    /* Whole frames only: drop what's been sent first so the limit counts what's still queued. */
-    if (ws->out_off > 0 && ws->out_off == ws->out.len) {
-        ez_buf_reset(&ws->out);
-        ws->out_off = 0;
-    } else if (ws->out_off > 65536 && ws->out_off * 2 > ws->out.len) {
-        memmove(ws->out.data, ws->out.data + ws->out_off, ws->out.len - ws->out_off);
-        ws->out.len -= ws->out_off;
-        ws->out_off = 0;
-    }
-    size_t before = ws->out.len;
+    drop_sent(ws);
+    size_t before = ws->out.len; /* whole frames only */
     if (ez_buf_append(&ws->out, h, hl) != 0 || (len && ez_buf_append(&ws->out, data, len) != 0)) {
         ws->out.len = before;
         return -1;
@@ -401,13 +417,12 @@ void ez_ws_message_done(ez_ws *ws)
 /* ---- The handshake ---- */
 
 /* True when a header called name lists token (comma-separated, any case). */
-static bool header_has_token(const ez_req *req, const char *name, const char *token)
+bool ez_headers_list(const ez_header *hs, size_t n, const char *name, ez_str token)
 {
-    size_t tl = strlen(token);
-    for (size_t h = 0; h < req->nheaders; h++) {
-        if (!ez_str_ieq_cstr(req->headers[h].name, name))
+    for (size_t h = 0; h < n; h++) {
+        if (!ez_str_ieq_cstr(hs[h].name, name))
             continue;
-        const char *p = req->headers[h].value.ptr, *end = p + req->headers[h].value.len;
+        const char *p = hs[h].value.ptr, *end = p + hs[h].value.len;
         while (p < end) {
             while (p < end && (*p == ' ' || *p == '\t' || *p == ','))
                 p++;
@@ -417,7 +432,7 @@ static bool header_has_token(const ez_req *req, const char *name, const char *to
             const char *e = q;
             while (e > p && (e[-1] == ' ' || e[-1] == '\t'))
                 e--;
-            if ((size_t)(e - p) == tl && strncasecmp(p, token, tl) == 0)
+            if ((size_t)(e - p) == token.len && strncasecmp(p, token.ptr, token.len) == 0)
                 return true;
             p = q;
         }
@@ -425,12 +440,32 @@ static bool header_has_token(const ez_req *req, const char *name, const char *to
     return false;
 }
 
+static bool header_has_token(const ez_req *req, const char *name, const char *token)
+{
+    return ez_headers_list(req->headers, req->nheaders, name, (ez_str){ token, strlen(token) });
+}
+
+_Static_assert(EZ_WS_ACCEPT_LEN == EZ_BASE64_LEN(EZ_SHA1_LEN), "a hash in base64");
+
+int ez_ws_accept_for(ez_str key, char accept[EZ_WS_ACCEPT_LEN])
+{
+    uint8_t raw[18], digest[EZ_SHA1_LEN];
+    char text[24 + sizeof WS_GUID];
+    if (key.len != 24 || ez_base64_decode(key.ptr, key.len, raw, sizeof raw, false) != 16)
+        return -1;
+    memcpy(text, key.ptr, key.len);
+    memcpy(text + key.len, WS_GUID, sizeof WS_GUID - 1);
+    ez_sha1(text, key.len + sizeof WS_GUID - 1, digest);
+    ez_base64_encode(digest, sizeof digest, accept, false);
+    return 0;
+}
+
 int ez_ws_accept(ez_req *req, ez_res *res, const ez_ws_events *events, void *ctx)
 {
     if (!req || !res || !events || !events->message)
         return -1;
     ez_str key, v;
-    uint8_t raw[18];
+    char accept[EZ_WS_ACCEPT_LEN];
     if (req->method != EZ_GET || req->http_major != 1 || req->http_minor < 1 ||
         !header_has_token(req, "Connection", "upgrade") || !header_has_token(req, "Upgrade", "websocket"))
         return ez_res_error(res, 400);
@@ -439,8 +474,7 @@ int ez_ws_accept(ez_req *req, ez_res *res, const ez_ws_events *events, void *ctx
         ez_res_header(res, "Sec-WebSocket-Version", "13");
         return 0;
     }
-    if (!ez_req_header(req, "Sec-WebSocket-Key", &key) || key.len != 24 ||
-        ez_base64_decode(key.ptr, key.len, raw, sizeof raw, false) != 16)
+    if (!ez_req_header(req, "Sec-WebSocket-Key", &key) || ez_ws_accept_for(key, accept) != 0)
         return ez_res_error(res, 400);
     if (!events->any_origin && ez_req_header(req, "Origin", &v) && !ez_req_same_origin(req, v)) {
         ez_log(EZ_LOG_DEBUG, "refused a WebSocket from another site's page");
@@ -461,13 +495,6 @@ int ez_ws_accept(ez_req *req, ez_res *res, const ez_ws_events *events, void *ctx
         return -1;
     }
 
-    char text[64 + sizeof WS_GUID];
-    uint8_t digest[EZ_SHA1_LEN];
-    char accept[EZ_BASE64_LEN(EZ_SHA1_LEN)];
-    memcpy(text, key.ptr, key.len);
-    memcpy(text + key.len, WS_GUID, sizeof WS_GUID - 1);
-    ez_sha1(text, key.len + sizeof WS_GUID - 1, digest);
-    ez_base64_encode(digest, sizeof digest, accept, false);
     res->status = 101;
     res->upgrade = true;
     if (ez_res_header(res, "Sec-WebSocket-Accept", accept) != 0 ||

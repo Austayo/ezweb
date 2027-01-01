@@ -2,13 +2,39 @@
  * frames, protocol errors, closing, publishing across workers, coroutine callbacks that wait,
  * and closing on shutdown. The client side is written out by hand here.
  *
- * Usage: ez_ws_test path/to/ez_ws_app */
+ * Usage: ez_ws_test path/to/ez_ws_app [path/to/ez_proxy_app]
+ *
+ * With the second, all of it goes through ezweb's reverse proxy, and shouldn't be able to tell. */
 #include "testlib.h"
 
-static const char *app_exe;
+static const char *app_exe, *proxy_exe;
+static pid_t proxy_pid = -1;
+
+static bool start_proxy(void)
+{
+    if (proxy_pid > 0) { /* the last one's */
+        pid_t app = server_pid;
+        server_pid = proxy_pid;
+        CHECK(stop_server(5000) == 0);
+        server_pid = app;
+    }
+    char target[64], port_s[16];
+    snprintf(target, sizeof target, "http://127.0.0.1:%u", port);
+    setenv("PROXY_TARGET", target, 1);
+    pid_t app = server_pid;
+    port = pick_port();
+    snprintf(port_s, sizeof port_s, "%u", port);
+    char *const args[] = { (char *)proxy_exe, (char *)"--bind", (char *)"127.0.0.1", (char *)"--port", port_s,
+                           (char *)"--workers", (char *)"1", (char *)"--quiet", NULL };
+    bool ok = start_server_args(args, "ws-proxy.log");
+    proxy_pid = server_pid;
+    server_pid = app;
+    return ok;
+}
 
 static bool start(const char *workers, const char *mode)
 {
+    setenv("PROXY_MODE", mode, 1);
     port = pick_port();
     char port_s[16];
     snprintf(port_s, sizeof port_s, "%u", port);
@@ -16,7 +42,7 @@ static bool start(const char *workers, const char *mode)
     char *const args[] = { (char *)app_exe, (char *)"--bind", (char *)"127.0.0.1", (char *)"--port", port_s,
                            (char *)"--workers", (char *)workers, (char *)"--max-body-bytes", (char *)"256k",
                            (char *)"--quiet", NULL };
-    return start_server_args(args, "ws-server.log");
+    return start_server_args(args, "ws-server.log") && (!proxy_exe || start_proxy());
 }
 
 /* ---- A small WebSocket client ---- */
@@ -333,7 +359,8 @@ static void test_publish_across_workers(void)
 {
     /* Get chat connections on two different workers. The kernel tends to hand new connections to
      * the same idle worker, so connect plainly on even tries (that reaches the favoured worker)
-     * and while a slow request blocks it on odd ones (that reaches the other). */
+     * and while a slow request blocks it on odd ones (that reaches the other). Each after a pause: a
+     * worker that's still busy with the last connection doesn't get the next. */
     client chat[8], hold;
     int pids[8], n = 0;
     CHECK(ws_open(&chat[0], "/chat", NULL) == 101);
@@ -341,6 +368,7 @@ static void test_publish_across_workers(void)
     bool two = false;
     for (int tries = 0; tries < 6 && !two && n < 8; tries++) {
         bool held = tries % 2 == 1;
+        sleep_ms(50);
         if (held) {
             CHECK(client_open(&hold) && client_send(&hold, "GET /hold?ms=400 HTTP/1.1\r\nHost: l\r\n\r\n"));
             sleep_ms(50);
@@ -448,6 +476,7 @@ int main(int argc, char **argv)
         return 2;
     }
     app_exe = argv[1];
+    proxy_exe = argc > 2 ? argv[2] : NULL;
     signal(SIGPIPE, SIG_IGN);
 
     if (start("1", "inline")) {
@@ -472,6 +501,10 @@ int main(int argc, char **argv)
         RUN(test_shutdown_closes);
     } else {
         CHECK(!"the coroutine-mode server didn't start");
+    }
+    if (proxy_pid > 0) {
+        server_pid = proxy_pid;
+        CHECK(stop_server(5000) == 0);
     }
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

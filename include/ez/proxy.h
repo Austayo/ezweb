@@ -26,7 +26,9 @@
  * for /admin serves it to anyone who asks for /Admin.
  *
  * The connection to the app isn't encrypted, so keep it on this machine or a private network.
- * WebSockets don't go through yet.
+ *
+ * WebSockets go through too, as they are, for as long as both sides like and however quiet they are.
+ * When the server stops or restarts they're cut off, and pages have to open new ones.
  */
 #ifndef EZ_PROXY_H
 #define EZ_PROXY_H

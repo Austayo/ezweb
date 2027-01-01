@@ -47,6 +47,16 @@
   </tbody>
 </table>
 
+<h2 id="websockets">WebSockets</h2>
+<p>A WebSocket of the app behind goes through like the rest, with nothing to set up: when the app agrees to one, ezweb passes on what either side sends, as it is. So compression and subprotocols work, messages can be of any size, and neither side can send faster than the other one reads.</p>
+<ul>
+  <li><strong>Routes come first</strong> here as well: one that calls <a href="/websockets"><code>ez_ws_accept()</code></a> takes over that address.</li>
+  <li><strong>They may be quiet</strong> for as long as they like, whatever <code>timeout_ms</code> says. A quiet one whose other end has lost its network is found out within four minutes. An app that takes nothing of what it's sent for <code>timeout_ms</code> is given up on, and so is a visitor after <code>--write-timeout</code>.</li>
+  <li><strong>When ezweb stops or restarts,</strong> they're closed at once, without the goodbye ezweb's own ones get: pages see code 1006 and have to open a new one, as they do whenever a connection is lost.</li>
+  <li><strong>Other sites' pages</strong> can open WebSockets too, with the visitor's cookies, and it's up to the app behind to check the <code>Origin</code> header, which it gets. With a <code>user_header</code>, ezweb does so when somebody is signed in: another site's page gets 403, rather than a WebSocket in their name.</li>
+  <li>Each counts towards <code>--max-conns</code>. Nothing else can be switched to: a request to upgrade to HTTP/2, say, is passed on as an ordinary one.</li>
+</ul>
+
 <h2 id="options">Options</h2>
 <pre><code><span class="k">static const</span> ez_proxy_opts opts = { .user_header = "X-Forwarded-User", .timeout_ms = 120000 };
 ez_proxy(app, "/", "http://127.0.0.1:5000", &amp;opts);</code></pre>
@@ -55,7 +65,7 @@ ez_proxy(app, "/", "http://127.0.0.1:5000", &amp;opts);</code></pre>
   <tbody>
     <tr><td><code>user_header</code></td><td>none</td><td>A header with the name of whoever is signed in (<code>ez_user()</code>). It's left out when nobody is.</td></tr>
     <tr><td><code>connect_timeout_ms</code></td><td>5000</td><td>How long the app may take to accept a connection</td></tr>
-    <tr><td><code>timeout_ms</code></td><td>60000</td><td>How long it may say nothing, before it answers and between two pieces of its answer. An event stream may be quiet for as long as it likes.</td></tr>
+    <tr><td><code>timeout_ms</code></td><td>60000</td><td>How long it may say nothing, before it answers and between two pieces of its answer. An event stream or a WebSocket may be quiet for as long as it likes.</td></tr>
   </tbody>
 </table>
 
@@ -68,5 +78,4 @@ ez_proxy(app, "/", "http://127.0.0.1:5000", &amp;opts);</code></pre>
   <li><strong><code>ez_protect()</code> doesn't replace the app's own checks.</strong> ezweb refuses paths that could mean another than they seem to: with <code>.</code>, <code>..</code> or <code>//</code> in them, also encoded or behind a backslash or semicolon. But it can't know everything the app does with a path. One that doesn't mind capitals, as most ASP.NET apps don't, serves <code>/Admin</code> to anybody when only <code>/admin</code> is protected.</li>
   <li><strong>The connection to the app isn't encrypted.</strong> Keep it on the same machine or a private network; <code>https://</code> is refused.</li>
   <li><strong>A form is never sent twice.</strong> Connections to the app are kept and used again, but not for <code>POST</code> and the like, where there'd be no telling whether a request that got lost had been dealt with.</li>
-  <li><strong>WebSockets</strong> don't go through yet.</li>
 </ul>

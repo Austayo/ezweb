@@ -236,6 +236,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   target_link_libraries(ez_proxy_test PRIVATE ez_flags)
   add_test(NAME proxy COMMAND ez_proxy_test $<TARGET_FILE:ez_proxy_app>)
   set_tests_properties(proxy PROPERTIES TIMEOUT 120)
+  add_test(NAME proxy_ws COMMAND ez_ws_test $<TARGET_FILE:ez_ws_app> $<TARGET_FILE:ez_proxy_app>)
+  set_tests_properties(proxy_ws PROPERTIES TIMEOUT 120)
 
   # The database layer, with SQLite: in one process, then through a server in every run mode.
   if(TARGET ez_sqlite)

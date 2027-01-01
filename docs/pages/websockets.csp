@@ -68,6 +68,9 @@ ws.onopen = () =&gt; ws.send("hello");</code></pre>
   <li>Published messages go through a 1 MiB ring of memory shared by the workers, and each worker is woken to deliver them. A worker that falls more than the whole ring behind skips what it missed and logs a warning.</li>
 </ul>
 
+<h2 id="behind">An app behind this one</h2>
+<p>With ezweb in front of an existing app, that app's WebSockets go through as they are. See <a href="/proxy#websockets">Reverse proxy</a>.</p>
+
 <h2 id="limits">Limits and timeouts</h2>
 <table>
   <thead><tr><th></th><th>Limit</th></tr></thead>

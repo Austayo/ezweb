@@ -2,8 +2,10 @@
  *
  * Environment: TLS_ORDER=aes|chacha picks the cipher order; TLS_13=1 refuses TLS 1.2; TLS_HSTS=n
  * sends Strict-Transport-Security; TLS_STATIC=dir serves dir at /files; TLS_SANDBOX=1 sandboxes
- * the workers; TLS_NO_ADDON=1 leaves the add-on out, so --tls-cert must fail. */
+ * the workers; TLS_NO_ADDON=1 leaves the add-on out, so --tls-cert must fail; TLS_BEHIND=http://...
+ * has an app behind this one for /behind. */
 #include <ez/ez.h>
+#include <ez/proxy.h>
 #include <ez/sandbox.h>
 #include <ez/tls.h>
 #include <ez/websocket.h>
@@ -107,6 +109,7 @@ static int setup(ez_app *app)
     const char *dir = getenv("TLS_STATIC");
     const char *sandbox = getenv("TLS_SANDBOX");
     const char *no_addon = getenv("TLS_NO_ADDON");
+    const char *behind = getenv("TLS_BEHIND");
     ez_tls_opts opts = {
         .order = !order                     ? EZ_TLS_ORDER_AUTO
                  : strcmp(order, "aes") == 0 ? EZ_TLS_ORDER_AES
@@ -124,6 +127,8 @@ static int setup(ez_app *app)
         ez_route(app, EZ_GET, "/ws", ws_route, (void *)&ws_events) != 0)
         return -1;
     if (dir && ez_static(app, "/files", dir) != 0)
+        return -1;
+    if (behind && ez_proxy(app, "/behind", behind, NULL) != 0)
         return -1;
     if (sandbox && strcmp(sandbox, "1") == 0 && ez_sandbox(app) != 0)
         return -1;

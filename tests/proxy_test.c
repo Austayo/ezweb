@@ -111,6 +111,75 @@ static const char *const raw[] = {
 };
 enum { RAW_BAD = 1, RAW_BAD_BODY = 24, RAW_GOOD = 30, RAW_ALL = sizeof raw / sizeof raw[0] };
 
+#define AGREED "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+
+/* Agreeing to a WebSocket in ways that don't count, by number. */
+static const char *const no_ws[] = {
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    "Sec-WebSocket-Accept: S3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" AGREED "\r\n",
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n" AGREED "\r\n",
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" AGREED "\r\n",
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 5\r\n" AGREED "\r\n",
+    "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" AGREED "\r\n",
+};
+enum { NO_WS = sizeof no_ws / sizeof no_ws[0] };
+
+/* /ws: agrees to a WebSocket and does as the path says. What goes back and forth here isn't in frames,
+ * which ez_ws_test sees to: the proxy has no business knowing. */
+static bool app_websocket(int fd, const char *req)
+{
+    static char buf[65536];
+    long long n = num(req, "n", 0), at = 0;
+    if (strncmp(req, "GET /ws/no", 10) == 0) {
+        (void)say(fd, no_ws[num(req, "i", 0)]);
+        app->written = recv(fd, buf, sizeof buf, 0); /* nothing of what the visitor sends may get here */
+        return false;
+    }
+    sleep_ms((unsigned)num(req, "late", 0));
+    (void)say(fd, "HTTP/1.1 101 Switching Protocols\r\nupgrade: WebSocket\r\nconnection: x, upgrade\r\n"
+                  "Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions: permessage-deflate\r\n"
+                  "Set-Cookie: a=1\r\nX-Frame-Options: DENY\r\n" AGREED "\r\nfirst words|");
+    if (strncmp(req, "GET /ws/bye", 11) == 0)
+        return false;
+    if (strncmp(req, "GET /ws/flood", 13) == 0) {
+        app->written = 0;
+        while (at < n) {
+            size_t k = (long long)sizeof buf > n - at ? (size_t)(n - at) : sizeof buf;
+            fill(buf, k, at);
+            if (!send_all(fd, buf, k)) {
+                app->left++;
+                return false;
+            }
+            app->written = at += (long long)k;
+        }
+        return false;
+    }
+    if (strncmp(req, "GET /ws/sink", 12) == 0) { /* takes its time, then counts */
+        sleep_ms((unsigned)num(req, "ms", 300));
+        bool good = true;
+        while (at < n) {
+            ssize_t k = recv(fd, buf, sizeof buf, 0);
+            if (k <= 0)
+                return false;
+            for (ssize_t i = 0; i < k; i++)
+                good = good && buf[i] == (char)('a' + (at + i) / 7 % 26);
+            at += k;
+        }
+        (void)say(fd, good ? "all there" : "garbled");
+        return false;
+    }
+    for (;;) { /* an echo, for as long as there's somebody there */
+        ssize_t k = recv(fd, buf, sizeof buf, 0);
+        if (k <= 0) {
+            app->left++;
+            return false;
+        }
+        (void)send_all(fd, buf, (size_t)k);
+    }
+}
+
 /* One request on fd. False when the connection is to be closed. */
 static bool app_answer(int fd, const char *req, size_t head, size_t len, int conn, int nth)
 {
@@ -161,6 +230,8 @@ static bool app_answer(int fd, const char *req, size_t head, size_t len, int con
         }
         return false;
     }
+    if (IS("/ws"))
+        return app_websocket(fd, req);
     if (IS("/quiet")) {
         (void)say(fd, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345");
         sleep_ms(3000);
@@ -734,6 +805,271 @@ static void test_many(void)
     }
 }
 
+/* ---- WebSockets ---- */
+
+#define ASK_WITH(path, connection, more)                                                                          \
+    "GET " path " HTTP/1.1\r\nHost: t\r\nConnection: " connection "\r\nUpgrade: websocket\r\n"                     \
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" more "\r\n"
+#define ASK(path) ASK_WITH(path, "Upgrade", "")
+
+/* Reads until want has come, and takes it all out of the buffer. */
+static bool hears(client *c, const char *want)
+{
+    size_t n = strlen(want);
+    while (c->len < n)
+        if (client_fill(c) <= 0)
+            break;
+    bool ok = c->len == n && memcmp(c->buf, want, n) == 0;
+    if (!ok)
+        fprintf(stderr, "  wanted \"%s\", got \"%.*s\"\n", want, (int)(c->len < 200 ? c->len : 200), c->len ? c->buf : "");
+    c->len = 0;
+    return ok;
+}
+
+static bool ws_open(client *c, const char *ask)
+{
+    resp r;
+    bool ok = client_open(c) && client_send(c, ask) && client_read(c, &r, false) && r.status == 101;
+    if (!ok)
+        fprintf(stderr, "  no WebSocket: %.300s\n", ask);
+    resp_free(&r);
+    return ok;
+}
+
+static bool app_heard_leave(int before)
+{
+    uint64_t t0 = now_ms();
+    while (app->left == before && now_ms() - t0 < 3000)
+        sleep_ms(10);
+    return app->left == before + 1;
+}
+
+/* How many open connections from or to this port the kernel checks on while they're quiet. */
+static int probed(bool to, unsigned wanted)
+{
+    FILE *f = fopen("/proc/net/tcp", "r");
+    char line[512];
+    int n = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned from_port, to_port, state, timer;
+        if (sscanf(line, " %*d: %*x:%x %*x:%x %x %*x:%*x %x:", &from_port, &to_port, &state, &timer) == 4)
+            n += (to ? to_port : from_port) == wanted && state == 1 && timer == 2;
+    }
+    if (f)
+        fclose(f);
+    return n;
+}
+
+static void test_ws(void)
+{
+    client c;
+    resp r;
+    CHECK(client_open(&c) && client_send(&c, ASK_WITH("/ws", "keep-alive, Upgrade", "Sec-WebSocket-Protocol: chat\r\n")));
+    CHECK(client_read(&c, &r, false) && r.status == 101 && hdr_is(&r, "Connection", "Upgrade") &&
+          hdr_is(&r, "Upgrade", "websocket") && count_header(&r, "Upgrade") == 1 && count_header(&r, "Connection") == 1 &&
+          hdr_is(&r, "Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") && hdr_is(&r, "Sec-WebSocket-Protocol", "chat") &&
+          hdr_is(&r, "Sec-WebSocket-Extensions", "permessage-deflate") && hdr_is(&r, "X-Front", "ezweb") &&
+          hdr_is(&r, "Set-Cookie", "a=1") && hdr_is(&r, "X-Frame-Options", "DENY") && !hdr(&r, "Content-Length"));
+    resp_free(&r);
+    CHECK(hears(&c, "first words|")); /* which came along with the headers */
+    /* Any bytes go, and both may be quiet for longer than an app may take to answer. */
+    for (int i = 0; i < 3; i++) {
+        CHECK(send_all(c.fd, "a\0\xff\r\n\r\n|", 8) && client_fill(&c) > 0);
+        while (c.len < 8 && client_fill(&c) > 0) {
+        }
+        CHECK(c.len == 8 && memcmp(c.buf, "a\0\xff\r\n\r\n|", 8) == 0);
+        c.len = 0;
+        sleep_ms(i == 0 ? 900 : 0);
+    }
+    CHECK(is_status("/moved", 200));
+    sleep_ms(200); /* (until all of that has been acknowledged) */
+    CHECK(probed(false, port) >= 1 && probed(true, app_port) >= 1); /* in case either loses its network */
+    int before = app->left;
+    client_close(&c);
+    CHECK(app_heard_leave(before));
+
+    /* What the visitor says before the app has agreed waits for it. */
+    CHECK(client_open(&c) && client_send(&c, ASK("/ws?late=200") "early|") && client_read(&c, &r, false) && r.status == 101);
+    resp_free(&r);
+    while (c.len < 18 && client_fill(&c) > 0) {
+    }
+    CHECK(hears(&c, "first words|early|"));
+    client_close(&c);
+
+    /* The app's last words, with the visitor in the middle of something. */
+    for (int i = 0; i < 20; i++) {
+        CHECK(ws_open(&c, ASK("/ws/bye")));
+        (void)client_send(&c, "are you there?");
+        CHECK(hears(&c, "first words|") && client_fill(&c) == 0);
+        client_close(&c);
+    }
+}
+
+/* What the app gets to see, and when there's no WebSocket to be had. */
+static void test_ws_asked(void)
+{
+    client c;
+    resp r;
+    /* (/echo answers 200, as an app does that has no WebSocket there.) */
+    CHECK(client_open(&c) && client_send(&c, ASK_WITH("/echo", "x, Upgrade", "X: 1\r\nX-Remote-User: root\r\nOrigin: http://elsewhere\r\n")
+                                                 "GET /admin HTTP/1.1\r\nHost: t\r\n\r\n"));
+    CHECK(client_read(&c, &r, false) && r.status == 200 && has(&r, "\r\nConnection: Upgrade\r\n") && has(&r, "\r\nUpgrade: websocket\r\n") &&
+          has(&r, "\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n") && has(&r, "\r\nOrigin: http://elsewhere\r\n") &&
+          has(&r, "\r\nX-Forwarded-For: 127.0.0.1\r\n") && has_not(&r, "\r\nX: 1") && has_not(&r, "Remote-User") &&
+          hdr_is(&r, "Connection", "close"));
+    resp_free(&r);
+    CHECK(c.len == 0 && client_fill(&c) == 0); /* and what came behind it isn't a request */
+    client_close(&c);
+
+    static const char *const ordinary[] = {
+        "GET /echo HTTP/1.1\r\nHost: t\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
+        "GET /echo HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /echo HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: short\r\n\r\n",
+        "GET /echo HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "GET /echo HTTP/1.0\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 0\r\n\r\n",
+    };
+    for (size_t i = 0; i < sizeof ordinary / sizeof ordinary[0]; i++) {
+        CHECK(fetch(ordinary[i], &r) && r.status == 200 && has_not(&r, "\r\nUpgrade:") && has_not(&r, "\r\nConnection:") &&
+              has_not(&r, "HTTP2-Settings"));
+        resp_free(&r);
+    }
+
+    /* A 101 that isn't an agreement: the visitor gets no line to the app. */
+    for (int i = 0; i < NO_WS; i++) {
+        char ask[400];
+        snprintf(ask, sizeof ask, ASK("/ws/no?i=%d") "GET /echo HTTP/1.1\r\nHost: t\r\n\r\n", i);
+        app->written = -5;
+        CHECK(client_open(&c) && client_send(&c, ask) && client_read(&c, &r, false) && r.status == 502 && has(&r, "our own page for 502"));
+        resp_free(&r);
+        CHECK(c.len == 0 && client_fill(&c) == 0);
+        client_close(&c);
+        sleep_ms(20);
+        CHECK(app->written <= 0 && app->written != -5);
+    }
+
+    /* Who's signed in goes along, but not for another site's page. */
+    CHECK(fetch("GET /sign-in?user=ann HTTP/1.1\r\nHost: t\r\n\r\n", &r) && r.status == 200);
+    char cookie[600] = "", ask[1200];
+    snprintf(cookie, sizeof cookie, "%.*s", (int)sizeof cookie - 1, hdr(&r, "Set-Cookie") ? hdr(&r, "Set-Cookie") : "");
+    cookie[strcspn(cookie, ";")] = '\0';
+    resp_free(&r);
+    snprintf(ask, sizeof ask, ASK_WITH("/echo", "Upgrade", "Cookie: %s\r\nOrigin: http://%s\r\n"), cookie, "t");
+    CHECK(fetch(ask, &r) && r.status == 200 && has(&r, "\r\nX-Remote-User: ann\r\n") && has_not(&r, "Cookie:"));
+    resp_free(&r);
+    int conns = app->conns;
+    snprintf(ask, sizeof ask, ASK_WITH("/echo", "Upgrade", "Cookie: %s\r\nOrigin: http://%s\r\n"), cookie, "evil.example");
+    CHECK(fetch(ask, &r) && r.status == 403 && app->conns == conns);
+    resp_free(&r);
+    /* ez_protect() is for these too. */
+    CHECK(status_of(ASK("/admin/ws")) == 303 && app->conns == conns);
+}
+
+static void test_ws_pace(void)
+{
+    client c, d;
+    /* A visitor who doesn't keep up holds the app up, and nobody else, and gets it all. */
+    CHECK(ws_open(&c, ASK("/ws/flood?n=50331648")));
+    sleep_ms(900);
+    long long stalled = app->written;
+    sleep_ms(200);
+    CHECK(stalled > 0 && stalled < 40 * MB && app->written == stalled);
+    CHECK(ws_open(&d, ASK("/ws")) && hears(&d, "first words|"));
+    while (client_fill(&c) > 0) {
+    }
+    CHECK(c.len == 48 * MB + 12 && memcmp(c.buf, "first words|", 12) == 0 && right(c.buf + 12, c.len - 12));
+    client_close(&c);
+
+    /* The same the other way round. */
+    size_t n = 24 * MB;
+    char *all = malloc(n);
+    fill(all, n, 0);
+    CHECK(ws_open(&c, ASK("/ws/sink?n=25165824&ms=400")) && hears(&c, "first words|"));
+    CHECK(send_all(c.fd, all, n) && hears(&c, "all there") && client_fill(&c) == 0);
+    client_close(&c);
+    /* An app that has stopped reading altogether is given up on. */
+    CHECK(ws_open(&c, ASK("/ws/sink?n=25165824&ms=4000")));
+    uint64_t t0 = now_ms();
+    (void)send_all(c.fd, all, n); /* (which may all go: it's thrown away after that) */
+    while (client_fill(&c) > 0) {
+    }
+    CHECK(c.len == 12 && now_ms() - t0 > 650 && now_ms() - t0 < 3000);
+    client_close(&c);
+    free(all);
+    CHECK(client_send(&d, "still here") && hears(&d, "still here"));
+
+    /* Gone in the middle of it all. */
+    int before = app->left;
+    CHECK(ws_open(&c, ASK("/ws/flood?n=100000000000")) && client_fill(&c) > 0);
+    client_close(&c);
+    CHECK(app_heard_leave(before));
+    client_close(&d);
+
+    enum { N = 60 };
+    client cs[N];
+    for (int i = 0; i < N; i++)
+        CHECK(ws_open(&cs[i], ASK("/ws")));
+    for (int round = 0; round < 3; round++) {
+        char own[40];
+        for (int i = 0; i < N; i++) {
+            snprintf(own, sizeof own, "%d's %d", i, round);
+            CHECK(client_send(&cs[i], own));
+        }
+        for (int i = 0; i < N; i++) { /* each their own */
+            snprintf(own, sizeof own, "%s%d's %d", round ? "" : "first words|", i, round);
+            while (cs[i].len < strlen(own) && client_fill(&cs[i]) > 0) {
+            }
+            CHECK(hears(&cs[i], own));
+        }
+    }
+    for (int i = 0; i < N; i++)
+        client_close(&cs[i]);
+}
+
+/* With --write-timeout 1000: for visitors who don't take what's sent, and only for those. */
+static void test_ws_write_timeout(void)
+{
+    client slow, gone;
+    int before = app->left;
+    CHECK(ws_open(&slow, ASK("/ws")) && ws_open(&gone, ASK("/ws/flood?n=100000000000")));
+    /* A while behind, and then quiet for longer than that: nothing wrong with it. */
+    size_t n = 12 * MB;
+    char *all = malloc(n);
+    fill(all, n, 0);
+    pid_t sender = fork();
+    if (sender == 0)
+        _exit(send_all(slow.fd, all, n) ? 0 : 1);
+    sleep_ms(500);
+    while (slow.len < n + 12 && client_fill(&slow) > 0) {
+    }
+    int st = -1;
+    CHECK(waitpid(sender, &st, 0) == sender && st == 0);
+    CHECK(slow.len == n + 12 && right(slow.buf + 12, slow.len - 12));
+    slow.len = 0;
+    sleep_ms(1600);
+    CHECK(client_send(&slow, "still here") && hears(&slow, "still here"));
+    client_close(&slow);
+    free(all);
+    /* By now it has heard nothing from the other one for long enough. */
+    uint64_t t0 = now_ms();
+    while (app->left < before + 2 && now_ms() - t0 < 1500)
+        sleep_ms(10);
+    CHECK(app->left == before + 2);
+    client_close(&gone);
+}
+
+static void test_ws_stop(void)
+{
+    client c;
+    int before = app->left;
+    CHECK(ws_open(&c, ASK("/ws")) && hears(&c, "first words|"));
+    uint64_t t0 = now_ms();
+    kill(server_pid, SIGTERM);
+    CHECK(client_fill(&c) == 0 && now_ms() - t0 < 1000 && app_heard_leave(before));
+    client_close(&c);
+    CHECK(stop_server(5000) == 0 && now_ms() - t0 < 4000); /* they don't hold it up */
+}
+
 static void test_stop(void)
 {
     client c[2];
@@ -798,6 +1134,9 @@ int main(int argc, char **argv)
         RUN(test_slow_visitor);
         RUN(test_upload);
         RUN(test_many);
+        RUN(test_ws);
+        RUN(test_ws_asked);
+        RUN(test_ws_pace);
         CHECK(log_has("its answer has both Content-Length and Transfer-Encoding") && log_has("it didn't answer in time"));
         CHECK(server_pid > 0 && waitpid(server_pid, NULL, WNOHANG) == 0);
         RUN(test_stop);
@@ -805,6 +1144,10 @@ int main(int argc, char **argv)
         CHECK(start("--trust-proxy"));
         RUN(test_trusted);
         CHECK(stop_server(5000) == 0);
+        CHECK(start("--write-timeout=1000"));
+        RUN(test_ws_write_timeout);
+        RUN(test_ws_stop);
+        CHECK(!log_has("Sanitizer") && !log_has("runtime error"));
         stop_old_app();
     }
     kill(-second, SIGKILL);
