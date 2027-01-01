@@ -385,17 +385,22 @@ static void test_migrations(void)
 
 /* ---- Through a server ---- */
 
-static bool start_app(const char *mode)
+static bool start_app_at(const char *where, const char *mode)
 {
     port = pick_port();
     char port_s[16];
     snprintf(port_s, sizeof port_s, "%u", port);
-    snprintf(conninfo, sizeof conninfo, "host=%s port=%d user=ezu", dir, fake_port);
-    setenv("PG_CONNINFO", conninfo, 1);
+    setenv("PG_CONNINFO", where, 1);
     setenv("PG_MODE", mode, 1);
     char *const args[] = { (char *)app_exe, (char *)"--bind", (char *)"127.0.0.1", (char *)"--port", port_s,
                            (char *)"--workers", (char *)"1", NULL };
     return start_server_args(args, "pg-server.log");
+}
+
+static bool start_app(const char *mode)
+{
+    snprintf(conninfo, sizeof conninfo, "host=%s port=%d user=ezu", dir, fake_port);
+    return start_app_at(conninfo, mode);
 }
 
 static bool page_has(const char *path, int status, const char *want)
@@ -473,6 +478,37 @@ static void test_server_coroutine(void)
     CHECK(stop_server(5000) == 0);
 }
 
+/* A server that takes the connection and then says nothing: only the requests that need the database
+ * wait for it, and those that find the pool full of such connections get their turn and their answer. */
+static void test_silent_server(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in sa = { .sin_family = AF_INET };
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t n = sizeof sa;
+    CHECK(fd >= 0 && bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(fd, 16) == 0 &&
+          getsockname(fd, (struct sockaddr *)&sa, &n) == 0);
+    char where[96];
+    snprintf(where, sizeof where, "host=127.0.0.1 port=%d user=ezu connect_timeout=1", ntohs(sa.sin_port));
+    CHECK(start_app_at(where, "coroutine"));
+    client cs[3]; /* two connections: the third waits for a place */
+    for (int i = 0; i < 3; i++)
+        CHECK(send_get(&cs[i], "/echo?v=hi"));
+    sleep_ms(100);
+    uint64_t t0 = now_ms();
+    CHECK(page_has("/fast", 200, "fast"));
+    CHECK(now_ms() - t0 < 300);
+    for (int i = 0; i < 3; i++) {
+        resp r;
+        CHECK(client_read(&cs[i], &r, false) && r.status == 500);
+        resp_free(&r);
+        client_close(&cs[i]);
+    }
+    CHECK(now_ms() - t0 < 4000);
+    CHECK(stop_server(5000) == 0);
+    close(fd);
+}
+
 static void remove_tree(const char *path)
 {
     DIR *d = opendir(path);
@@ -518,6 +554,7 @@ int main(int argc, char **argv)
     ez_db_free_all(&app);
     RUN(test_server_inline);
     RUN(test_server_coroutine);
+    RUN(test_silent_server);
 
     stop_fake();
     remove_tree(dir);

@@ -507,7 +507,8 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-/* Waits for fd until the deadline (0: no deadline). 1 when ready, 0 on timeout, -1 on error. */
+/* Waits for fd until the deadline (0: no deadline). 1 when ready, 0 on timeout, -1 on error. A
+ * request in coroutine mode waits alone: a server that says nothing holds nobody else up. */
 static int wait_for(int fd, short events, uint64_t deadline)
 {
     for (;;) {
@@ -518,8 +519,7 @@ static int wait_for(int fd, short events, uint64_t deadline)
                 return 0;
             left = (int)(deadline - now);
         }
-        struct pollfd pfd = { .fd = fd, .events = events };
-        int n = poll(&pfd, 1, left);
+        int n = ez_wait_fd(fd, ((events & POLLIN) ? EZ_IO_READ : 0) | ((events & POLLOUT) ? EZ_IO_WRITE : 0), left);
         if (n < 0 && errno == EINTR)
             continue;
         return n < 0 ? -1 : n > 0;
