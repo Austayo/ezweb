@@ -40,7 +40,7 @@
   <li><b>Handler</b><span>The route's handler, or a page, builds the response. No route gives 404; a route for another method gives 405.</span></li>
   <li><b>Errors</b><span>A handler that fails gives 500. For any error status, the status page renders the body. See <a href="/responses#errors">Error pages</a>.</span></li>
   <li><b>Write</b><span>The status line and headers are added, then the body is written; files go straight from disk with <code>sendfile</code>.</span></li>
-  <li><b>Log and reset</b><span>One access-log line, then all of the request's memory is released at once.</span></li>
+  <li><b>Log and reset</b><span>One access-log line (the path without its query, which can hold searches, codes and keys), then all of the request's memory is released at once.</span></li>
 </ol>
 <p>On a keep-alive connection the next request starts at <em>Parse</em>. Pipelined requests are answered in order. A connection is closed after 1,000 requests so long-lived clients are spread across workers over time.</p>
 

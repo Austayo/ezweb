@@ -692,8 +692,10 @@ static void send_error(worker *w, conn *c, int status)
 static void log_access(const conn *c, const ez_req *req, const ez_res *res, long long bytes, uint64_t t0)
 {
     char target[256];
+    /* (Up to the query: what people type, and keys and codes in links, aren't the log's business.) */
+    const char *q = req->target.ptr ? memchr(req->target.ptr, '?', req->target.len) : NULL;
     ez_log_sanitize(target, sizeof target, req->target.ptr ? req->target.ptr : "",
-                    req->target.ptr ? req->target.len : 0);
+                    q ? (size_t)(q - req->target.ptr) + 1 : req->target.ptr ? req->target.len : 0);
     double ms = (double)(ez_now_us() - t0) / 1000.0;
     ez_log(EZ_LOG_INFO, "%s \"%.*s %s\" %d %lld %.2fms", c->peer, (int)req->method_name.len,
            req->method_name.ptr ? req->method_name.ptr : "", target, res->status, bytes, ms);
