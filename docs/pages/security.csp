@@ -113,6 +113,7 @@ ez_session_end(req);                           <span class="c">/* deletes it, an
 <ul>
   <li>Hashing is slow and memory-hungry on purpose, so stolen hashes are expensive to crack. The default is 2 passes over 19 MiB, OWASP's recommendation, which takes a fraction of a second on a Raspberry Pi 4.</li>
   <li><code>ez_password_verify(NULL, typed)</code>, for a user who doesn't exist, takes as long as a real check and returns false, so response times don't reveal which names exist.</li>
+  <li><code>ez_password_check(hash, typed)</code> tells a wrong password (0) from a check that couldn't be made (-1: no memory, or a queue of more than 15 seconds). Answer that with "try again", not "wrong password".</li>
   <li>The work runs on a thread of its own: in coroutine mode only the calling request waits. Each process runs one hash at a time by default, which caps the memory a burst of sign-ins can take.</li>
   <li><code>ez_password_set_cost(passes, memory_bytes, concurrent)</code> changes the cost; call it in <code>setup</code>.</li>
 </ul>
