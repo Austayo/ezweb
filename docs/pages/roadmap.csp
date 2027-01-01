@@ -20,7 +20,7 @@
   <li>HTTPS is tested with OpenSSL 3.5 as both server and client: TLS 1.2 and 1.3, ECDSA and RSA keys, both cipher orders, tickets across workers, reloads in certbot's file layout, and the key's absence from every worker's memory. With the kernel's <code>tls</code> module loaded (Linux 6.18), the whole suite also passes over kernel TLS with AES-GCM and ChaCha20-Poly1305; run as root, it checks that <code>--user</code> leaves the key process with one capability and still lets it read a renewed key only root may read. CI runs it as root in a container without that capability, where the key process does without.</li>
   <li>The Postgres add-on is tested against a real PostgreSQL (16, and 17 in CI), and against a stand-in server for what a real one can't be made to do, such as breaking off half way through a row. The sandbox suite tries each thing it should refuse from inside a running worker.</li>
   <li>This documentation site and the demo app (<code>examples/demo</code>) each have a smoke test that starts the real server and drives it over HTTP.</li>
-  <li><strong>Nothing has run on 64-bit Arm yet.</strong> The NEON scanning code has been compiled for aarch64 but not run, and the sandbox's seccomp filter for aarch64 hasn't been compiled or run there either. A Cortex-A72 board is the planned first test machine.</li>
+  <li>On 64-bit Arm, CI runs every suite, this site and the demo app on GitHub's Arm machines, with GCC and Clang, sanitizers on and as an optimised build. That covers the NEON scanning, the coroutine switch and the sandbox's seccomp filter for aarch64. <strong>It hasn't run on a small board yet:</strong> a Cortex-A72 is the planned first one. CI doesn't cover 32-bit ARM.</li>
 </ul>
 
 <h2 id="open">Open decisions</h2>

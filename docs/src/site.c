@@ -160,7 +160,7 @@ const char *site_status_text(site_status s)
 {
     switch (s) {
     case SITE_BUILT:
-        return "This exists and its tests pass on x86-64 Linux. It hasn't been run on 64-bit Arm yet.";
+        return "This exists, and its tests pass on x86-64 and 64-bit Arm Linux.";
     case SITE_PARTIAL:
         return "Some of this exists. Each section says whether it is built or planned.";
     case SITE_DESIGN:

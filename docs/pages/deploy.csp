@@ -93,7 +93,7 @@ WantedBy=multi-user.target</code></pre>
 <p>That gap is usually a fraction of a second, but it isn't zero. Handing the listening socket from the old master to the new one, so that upgrades drop nothing either, isn't built yet.</p>
 
 <h2 id="arm">Building for Arm</h2>
-<p>Many small servers and boards are 64-bit Arm (aarch64). ezweb is plain C with no library dependencies, so there are two ways to build for them. On aarch64 the parser and HTML escaping use NEON, which every 64-bit Arm processor has. <strong>Neither has been tried yet;</strong> the first run on a Cortex-A72 board is planned.</p>
+<p>Many small servers and boards are 64-bit Arm (aarch64). ezweb is plain C with no library dependencies, so there are two ways to build for them. On aarch64 the parser and HTML escaping use NEON, which every 64-bit Arm processor has. CI builds and tests all of it on 64-bit Arm servers; a first run on a small board, with a Cortex-A72, is still to come.</p>
 <h3 id="native">On the Arm machine itself</h3>
 <p>On a 64-bit Debian (or Raspberry Pi OS) system, install the same packages as on <a href="/start#needs">Getting started</a> and build exactly as on x86-64. This is the simplest route for testing.</p>
 <h3 id="cross">Cross-compiling</h3>
@@ -109,6 +109,7 @@ cmake -S myapp -B build/arm64 -G Ninja \
       -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
       -DEZ_CSPC=$PWD/build/host/ez_cspc
 cmake --build build/arm64</code></pre>
+<p>Add-ons that wrap other software need it for the target too, and are skipped without it, whatever the build machine has. On Debian that's <code>sudo dpkg --add-architecture arm64 &amp;&amp; sudo apt update</code>, then <code>sudo apt install libssl-dev:arm64</code>, and the same for <code>libsqlite3-dev</code> and <code>libsodium-dev</code>.</p>
 <p>A Yocto recipe, for building ezweb into an embedded Linux image, is also planned. With no dependencies to package, it only has to build the source tree.</p>
 
 <h2 id="checklist">Before going live</h2>

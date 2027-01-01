@@ -15,6 +15,13 @@ include(CheckPIESupported)
 check_pie_supported()
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# Cross-compiling, pkg-config has to look for the target's packages, where Debian puts them. Left to
+# itself it finds the build machine's OpenSSL. A toolchain that says where to look is left alone.
+if(CMAKE_CROSSCOMPILING AND CMAKE_LIBRARY_ARCHITECTURE AND NOT DEFINED ENV{PKG_CONFIG_LIBDIR}
+   AND NOT DEFINED ENV{PKG_CONFIG_SYSROOT_DIR})
+  set(ENV{PKG_CONFIG_LIBDIR} "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}/pkgconfig:/usr/share/pkgconfig")
+endif()
+
 # ezweb has no third-party dependencies. llhttp (Node.js's HTTP parser) is used only by the
 # differential fuzzer and the parser benchmark, which compare ezweb's parser with it.
 find_package(PkgConfig)
