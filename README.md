@@ -331,8 +331,8 @@ build/fuzz/fuzz_diff -max_total_time=600 fuzz/corpus-diff fuzz/corpus
 ```
 
 The benchmark ([bench/parser_bench.c](bench/parser_bench.c)) times the parser with each scan
-version against llhttp, and HTML escaping: `build/release/ez_bench`. On a Ryzen 7 5800X ezweb
-parsed the test requests 1.2 to 4.9 times as fast as llhttp; the figures are on the docs site's
+version against llhttp, and HTML escaping: `build/release/ez_bench`. On a 2.3 GHz Xeon ezweb
+parsed the test requests 1.8 to 7 times as fast as llhttp; the figures are on the docs site's
 Testing page ([docs/pages/testing.csp](docs/pages/testing.csp)).
 
 ## Layout
@@ -344,7 +344,7 @@ src/worker.c           event loop: connections, timeouts, writing responses, dra
 src/http_parser.c      strict HTTP/1.1 request parser with size limits
 src/http_response.c    and one for responses, for the proxy
 src/proxy.c            the reverse proxy
-src/scan.c             byte scanning with SSE2, AVX2 or NEON, and plain C
+src/scan.c             byte scanning with SSE2, AVX2 or NEON, and plain C (with scan_head.h)
 src/request.c          request accessors, query strings, path splitting
 src/response.c         response building and serialisation
 src/router.c           route patterns and matching

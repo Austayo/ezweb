@@ -142,17 +142,63 @@ static void exercise_request(ez_http_parser *hp, ez_arena *arena)
     check_response(&req, arena);
 }
 
+static bool same(ez_str a, ez_str b)
+{
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+/* A head that comes whole takes a shorter way through the parser. Whatever it is, that has to come to the same
+ * as the long way: here in pieces that are too small to have a whole head in them. */
+static void check_both_ways(const char *in, size_t size, size_t step, const ez_limits *limits)
+{
+    static ez_req a, b;
+    ez_http_parser whole, pieces;
+    ez_http_parser_init(&whole, limits);
+    ez_http_parser_init(&pieces, limits);
+    for (size_t off = 0; off < size;) {
+        size_t used = 0, at = off;
+        ez_parse_status st = ez_http_parser_feed(&whole, in + off, size - off, &used), st2 = EZ_PARSE_NEED_MORE;
+        while (at < size && st2 == EZ_PARSE_NEED_MORE) {
+            size_t k = 0;
+            st2 = ez_http_parser_feed(&pieces, in + at, size - at < step ? size - at : step, &k);
+            at += k;
+        }
+        REQUIRE(st == st2);
+        REQUIRE(whole.why ? pieces.why && strcmp(whole.why, pieces.why) == 0 : !pieces.why);
+        if (st != EZ_PARSE_DONE)
+            break;
+        off += used;
+        REQUIRE(off == at);
+        bool ok = ez_http_parser_request(&whole, &a);
+        REQUIRE(ok == ez_http_parser_request(&pieces, &b));
+        REQUIRE(a.method == b.method && same(a.method_name, b.method_name) && a.http_minor == b.http_minor);
+        REQUIRE(a.keep_alive == b.keep_alive && a.nheaders == b.nheaders && same(a.body, b.body));
+        REQUIRE(!ok || (same(a.target, b.target) && same(a.path, b.path) && same(a.query, b.query)));
+        REQUIRE(ez_http_parser_is_upgrade(&whole) == ez_http_parser_is_upgrade(&pieces));
+        REQUIRE(whole.expect_continue == pieces.expect_continue);
+        for (size_t i = 0; i < a.nheaders; i++)
+            REQUIRE(same(a.headers[i].name, b.headers[i].name) && same(a.headers[i].value, b.headers[i].value));
+        ez_http_parser_next(&whole);
+        ez_http_parser_next(&pieces);
+    }
+    ez_http_parser_free(&whole);
+    ez_http_parser_free(&pieces);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (!router_ready)
         setup_router();
     if (size < 1)
         return 0;
+    static const char *const simd[] = { "none", "sse2", "avx2", "neon" };
+    (void)ez_scan_use(simd[data[0] >> 6]); /* where there's no such thing, it stays as it was */
     size_t step = (size_t)data[0] % 64 + 1;
     const char *in = (const char *)data + 1;
     size--;
 
     ez_limits limits = { .max_header_bytes = 2048, .max_body_bytes = 2048, .max_headers = 16 };
+    check_both_ways(in, size, step % 16 + 1, &limits);
     ez_http_parser hp;
     ez_http_parser_init(&hp, &limits);
     ez_arena arena;
