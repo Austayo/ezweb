@@ -41,7 +41,8 @@ complete example app.
 - **Databases** (`<ez/db.h>`): pools, `$1` parameters, transactions, migrations, a per-query
   timeout, and the same code in every run mode. Drivers are add-on libraries:
   - `ez_sqlite`: SQLite in WAL mode, with each connection on its own thread in coroutine mode;
-  - `ez_pg`: PostgreSQL over its wire protocol, with no libpq and no threads; SCRAM logins.
+  - `ez_pg`: PostgreSQL over its wire protocol, with no libpq and no threads; SCRAM logins, and
+    `postgres://` addresses.
     `ez_pg_tls` adds TLS, for a database on another machine: the server's certificate is checked
     unless you say otherwise, and channel binding ties the login to it.
   - `ez_sqlc` turns named queries in `.sql` files into typed C functions, checked against the

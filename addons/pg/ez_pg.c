@@ -383,7 +383,67 @@ static int set_binding(ez_pg_params *p, const char *v, char *err, size_t errlen)
     return 0;
 }
 
-int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errlen)
+static int hexval(uint8_t ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+#define KEY_CHARS "abcdefghijklmnopqrstuvwxyz_"
+
+static bool known_key(const char *key)
+{
+    static const char *const keys[] = { "host", "port", "dbname", "user", "password", "application_name",
+                                        "connect_timeout", "sslmode", "sslrootcert", "channel_binding" };
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
+        if (strcmp(key, keys[i]) == 0)
+            return true;
+    return false;
+}
+
+static int set_key(ez_pg_params *p, const char *key, const char *value, size_t n, char *err, size_t errlen)
+{
+    if (n == 0 && (strcmp(key, "host") == 0 || strcmp(key, "port") == 0 || strcmp(key, "user") == 0))
+        return 0; /* the default */
+    if (strcmp(key, "host") == 0)
+        return set_field(p->host, sizeof p->host, value, n, key, err, errlen);
+    if (strcmp(key, "port") == 0)
+        return set_field(p->port, sizeof p->port, value, n, key, err, errlen);
+    if (strcmp(key, "dbname") == 0)
+        return set_field(p->dbname, sizeof p->dbname, value, n, key, err, errlen);
+    if (strcmp(key, "user") == 0)
+        return set_field(p->user, sizeof p->user, value, n, key, err, errlen);
+    if (strcmp(key, "password") == 0)
+        return set_field(p->password, sizeof p->password, value, n, key, err, errlen);
+    if (strcmp(key, "application_name") == 0)
+        return set_field(p->application_name, sizeof p->application_name, value, n, key, err, errlen);
+    if (strcmp(key, "connect_timeout") == 0) {
+        char *end;
+        long t = strtol(value, &end, 10);
+        if (n == 0 || *end || t < 1 || t > 3600) {
+            snprintf(err, errlen, "connect_timeout should be a number of seconds, 1 to 3600");
+            return -1;
+        }
+        p->connect_timeout = (int)t;
+        return 0;
+    }
+    if (strcmp(key, "sslmode") == 0)
+        return set_sslmode(p, value, err, errlen);
+    if (strcmp(key, "sslrootcert") == 0)
+        return set_field(p->sslrootcert, sizeof p->sslrootcert, value, n, key, err, errlen);
+    if (strcmp(key, "channel_binding") == 0)
+        return set_binding(p, value, err, errlen);
+    snprintf(err, errlen, "unknown key \"%s\" in the connection string", key);
+    return -1;
+}
+
+/* What holds where the connection string says nothing. */
+static int set_defaults(ez_pg_params *p, char *err, size_t errlen)
 {
     memset(p, 0, sizeof *p);
     const char *env;
@@ -408,7 +468,11 @@ int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errle
         return -1;
     snprintf(p->application_name, sizeof p->application_name, "ezweb");
     p->connect_timeout = 10;
+    return 0;
+}
 
+static int parse_pairs(const char *s, ez_pg_params *p, char *err, size_t errlen)
+{
     char value[512];
     while (s && *s) {
         while (*s == ' ' || *s == '\t' || *s == '\n')
@@ -430,7 +494,7 @@ int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errle
         while (*s == ' ')
             s++;
         if (k == 0 || *s != '=') {
-            snprintf(err, errlen, "the connection string should be key=value pairs");
+            snprintf(err, errlen, "the connection string should be key=value pairs, or an address that starts with postgres://");
             return -1;
         }
         s++;
@@ -465,40 +529,152 @@ int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errle
             }
         }
         value[n] = '\0';
-        int rc = 0;
-        if (strcmp(key, "host") == 0)
-            rc = set_field(p->host, sizeof p->host, value, n, key, err, errlen);
-        else if (strcmp(key, "port") == 0)
-            rc = set_field(p->port, sizeof p->port, value, n, key, err, errlen);
-        else if (strcmp(key, "dbname") == 0)
-            rc = set_field(p->dbname, sizeof p->dbname, value, n, key, err, errlen);
-        else if (strcmp(key, "user") == 0)
-            rc = set_field(p->user, sizeof p->user, value, n, key, err, errlen);
-        else if (strcmp(key, "password") == 0)
-            rc = set_field(p->password, sizeof p->password, value, n, key, err, errlen);
-        else if (strcmp(key, "application_name") == 0)
-            rc = set_field(p->application_name, sizeof p->application_name, value, n, key, err, errlen);
-        else if (strcmp(key, "connect_timeout") == 0) {
-            char *end;
-            long t = strtol(value, &end, 10);
-            if (n == 0 || *end || t < 1 || t > 3600) {
-                snprintf(err, errlen, "connect_timeout should be a number of seconds, 1 to 3600");
-                return -1;
-            }
-            p->connect_timeout = (int)t;
-        } else if (strcmp(key, "sslmode") == 0) {
-            rc = set_sslmode(p, value, err, errlen);
-        } else if (strcmp(key, "sslrootcert") == 0) {
-            rc = set_field(p->sslrootcert, sizeof p->sslrootcert, value, n, key, err, errlen);
-        } else if (strcmp(key, "channel_binding") == 0) {
-            rc = set_binding(p, value, err, errlen);
-        } else {
-            snprintf(err, errlen, "unknown key \"%s\" in the connection string", key);
-            return -1;
-        }
-        if (rc)
+        if (set_key(p, key, value, n, err, errlen) != 0)
             return -1;
     }
+    return 0;
+}
+
+/* A piece of an address, with its %XX decoded, into out. what names it in errors, which don't show any
+ * of the address: the password is in it. Returns its length, or -1. */
+static long url_piece(const char *s, size_t len, char *out, size_t cap, const char *what, char *err, size_t errlen)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t ch = (uint8_t)s[i];
+        if (ch == '%') {
+            int hi = i + 2 < len ? hexval((uint8_t)s[i + 1]) : -1, lo = hi >= 0 ? hexval((uint8_t)s[i + 2]) : -1;
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) {
+                snprintf(err, errlen, "the %s in the postgres:// address has a %% that isn't followed by two hex "
+                                      "digits (or is %%00): write %% itself as %%25", what);
+                return -1;
+            }
+            ch = (uint8_t)(hi << 4 | lo);
+            i += 2;
+        } else if (ch <= ' ' || ch == 0x7f) {
+            snprintf(err, errlen, "the %s in the postgres:// address has a space or line break: write a space as %%20",
+                     what);
+            return -1;
+        }
+        if (n == cap - 1) {
+            snprintf(err, errlen, "the %s in the postgres:// address is too long", what);
+            return -1;
+        }
+        out[n++] = (char)ch;
+    }
+    out[n] = '\0';
+    return (long)n;
+}
+
+/* One part of the address as the key it stands for. An empty one leaves the default. */
+static int url_key(ez_pg_params *p, const char *key, const char *s, size_t len, char *err, size_t errlen)
+{
+    char value[512];
+    if (len == 0)
+        return 0;
+    long n = url_piece(s, len, value, sizeof value, key, err, errlen);
+    return n < 0 ? -1 : set_key(p, key, value, (size_t)n, err, errlen);
+}
+
+/* What follows postgres://, read as libpq does: user:password@host:port/dbname?key=value&key=value,
+ * each part optional. Stricter where a password that should have been encoded would end up in the
+ * host, and from there in a DNS lookup and the log. */
+static int parse_url(const char *s, ez_pg_params *p, char *err, size_t errlen)
+{
+    size_t n = strcspn(s, "@/");
+    if (s[n] == '@') {
+        size_t u = strcspn(s, ":@");
+        if (url_key(p, "user", s, u, err, errlen) != 0 ||
+            (u < n && url_key(p, "password", s + u + 1, n - u - 1, err, errlen) != 0))
+            return -1;
+        s += n + 1;
+    }
+    if (strcspn(s, "@") < strcspn(s, "?")) {
+        snprintf(err, errlen, "there's an @ after the host in the postgres:// address: in a password, write @ as "
+                              "%%40, / as %%2F, : as %%3A and %% as %%25");
+        return -1;
+    }
+    if (*s == '[') { /* an IPv6 address */
+        n = strcspn(s, "]/?");
+        if (n < 2 || s[n] != ']' || !strchr(":/?", s[n + 1])) {
+            snprintf(err, errlen, "the [address] in the postgres:// address isn't complete");
+            return -1;
+        }
+        if (url_key(p, "host", s + 1, n - 1, err, errlen) != 0)
+            return -1;
+        s += n + 1;
+    } else {
+        n = strcspn(s, ":/?");
+        if (strcspn(s, ",") < strcspn(s, "/?")) {
+            snprintf(err, errlen, "the postgres:// address has several hosts: give one");
+            return -1;
+        }
+        if (url_key(p, "host", s, n, err, errlen) != 0)
+            return -1;
+        s += n;
+    }
+    if (*s == ':') {
+        n = strcspn(++s, "/?");
+        if (strspn(s, "0123456789") != n) {
+            snprintf(err, errlen, "port should be a number from 1 to 65535");
+            return -1;
+        }
+        if (url_key(p, "port", s, n, err, errlen) != 0)
+            return -1;
+        s += n;
+    }
+    if (*s == '/') {
+        n = strcspn(++s, "?");
+        if (url_key(p, "dbname", s, n, err, errlen) != 0)
+            return -1;
+        s += n;
+    }
+    if (*s == '?')
+        s++;
+    /* With an @ in here, this may well be the rest of a password, and not for showing. */
+    const bool show = !strchr(s, '@');
+    while (*s) {
+        char key[32], value[512];
+        n = strcspn(s, "&");
+        size_t k = strcspn(s, "=&");
+        if (k == 0 || s[k] != '=' || memchr(s + k + 1, '=', n - k - 1)) {
+            snprintf(err, errlen, "what follows the ? in the postgres:// address should be key=value&key=value");
+            return -1;
+        }
+        long v = -1;
+        if (url_piece(s, k, key, sizeof key, "name of a key", err, errlen) < 0 ||
+            (v = url_piece(s + k + 1, n - k - 1, value, sizeof value, known_key(key) ? key : "value of a key", err,
+                           errlen)) < 0)
+            return -1;
+        if (v == 0 && (strcmp(key, "host") == 0 || strcmp(key, "port") == 0 || strcmp(key, "user") == 0)) {
+            /* To libpq it takes back what came before the ?. */
+            snprintf(err, errlen, "the %s after the ? in the postgres:// address is empty", key);
+            return -1;
+        }
+        if (!known_key(key) && strcmp(key, "ssl") != 0 && (!show || strspn(key, KEY_CHARS) != strlen(key))) {
+            snprintf(err, errlen, "a key after the ? in the postgres:// address isn't one ez_pg knows; if that's part "
+                                  "of a password, write @ as %%40, / as %%2F, ? as %%3F and %% as %%25");
+            return -1;
+        }
+        const bool ssl = strcmp(key, "ssl") == 0 && strcmp(value, "true") == 0; /* JDBC's, which libpq takes too */
+        if ((ssl ? set_sslmode(p, "require", err, errlen) : set_key(p, key, value, (size_t)v, err, errlen)) != 0)
+            return -1;
+        s += n + (s[n] == '&');
+    }
+    return 0;
+}
+
+int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errlen)
+{
+    if (set_defaults(p, err, errlen) != 0)
+        return -1;
+    static const char *const schemes[] = { "postgres://", "postgresql://" };
+    size_t scheme = 0;
+    for (int i = 0; s && i < 2; i++)
+        if (strncmp(s, schemes[i], strlen(schemes[i])) == 0)
+            scheme = strlen(schemes[i]);
+    if ((scheme ? parse_url(s + scheme, p, err, errlen) : parse_pairs(s, p, err, errlen)) != 0)
+        return -1;
     if (!p->user[0]) {
         snprintf(err, errlen, "no user name: give user= in the connection string");
         return -1;
@@ -1227,17 +1403,6 @@ static int pg_start(void *conn, const char *sql, const ez_db_value *params, size
         return -1;
     }
     return 0;
-}
-
-static int hexval(uint8_t ch)
-{
-    if (ch >= '0' && ch <= '9')
-        return ch - '0';
-    if (ch >= 'a' && ch <= 'f')
-        return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'F')
-        return ch - 'A' + 10;
-    return -1;
 }
 
 /* One value of a row, from Postgres's text form. */

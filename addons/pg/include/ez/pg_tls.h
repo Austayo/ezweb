@@ -6,7 +6,8 @@
  *   #include <ez/pg_tls.h>
  *   db = ez_db_add(app, ez_pg_tls_driver(), "host=db.example.com dbname=shop user=shop", 4);
  *
- * Everything in <ez/pg.h> holds, with these in conninfo as well, named as libpq names them:
+ * Everything in <ez/pg.h> holds, with these in conninfo as well (after the ? in an address), named as
+ * libpq names them:
  *
  *   sslmode          verify-full  encrypt, and check that the server's certificate comes from a CA we
  *                                 trust and is for this host. The default here; libpq's is prefer.
