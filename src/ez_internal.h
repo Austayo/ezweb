@@ -216,6 +216,7 @@ struct ez_req {
     size_t nitems;
     ez_pipeline *pipeline; /* the pipeline running this request, for ez_res_defer() */
     const char *db_error;  /* why its last database query failed */
+    const void *tx_lost;   /* the ez_db whose transaction lost its connection, until it's ended */
     struct {
         void (*fn)(ez_req *req, void *ctx);
         void *ctx;

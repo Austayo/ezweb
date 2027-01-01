@@ -472,6 +472,11 @@ static db_slot *try_acquire(ez_db *db, bool *would_wait, char *err, size_t errle
 static db_slot *acquire(ez_req *req, ez_db *db, char *err, size_t errlen)
 {
     own_pool(db);
+    if (req && req->tx_lost == db) {
+        /* (On another connection it would be done by itself, and for good: half of what was meant.) */
+        snprintf(err, errlen, "the transaction was lost with its connection");
+        return NULL;
+    }
     db_slot *p = pinned_slot(db, req);
     if (p) {
         if (p->busy) {
@@ -601,8 +606,11 @@ ez_rows *ez_db_query(ez_req *req, ez_db *db, const char *sql, const ez_db_value 
         result_discard(&out);
         return NULL;
     }
+    const bool in_tx = s->pinned != NULL;
     int rc = run_sync(db, s, sql, params, nparams, &out, err, sizeof err);
     release(db, s);
+    if (in_tx && !pinned_slot(db, req))
+        req->tx_lost = db;
     ez_rows *rows = NULL;
     if (rc == EZ_DB_DONE && !out.error)
         rows = result_finish(&out);
@@ -685,14 +693,22 @@ int ez_db_begin(ez_req *req, ez_db *db)
 
 static int finish_tx(ez_req *req, ez_db *db, const char *sql)
 {
+    if (req && db && req->tx_lost == db) {
+        /* It ended when its connection did, with nothing of it kept. */
+        req->tx_lost = NULL;
+        set_error(req, "the transaction was lost with its connection");
+        return -1;
+    }
     db_slot *s = db ? pinned_slot(db, req) : NULL;
     if (!s) {
         set_error(req, "no transaction is open");
         return -1;
     }
     ez_rows *rows = ez_db_query(req, db, sql, NULL, 0);
-    if (s->pinned != req)
+    if (s->pinned != req) {
+        req->tx_lost = NULL;
         return rows ? 0 : -1; /* the connection was lost, and closed, which ended the transaction */
+    }
     s->pinned = NULL;
     /* Back to the pool for everyone, unless it failed: then the transaction may still be open on
      * it (a COMMIT can fail and leave it so), and closing it is the sure way to end it. */
