@@ -42,6 +42,8 @@ complete example app.
   timeout, and the same code in every run mode. Drivers are add-on libraries:
   - `ez_sqlite`: SQLite in WAL mode, with each connection on its own thread in coroutine mode;
   - `ez_pg`: PostgreSQL over its wire protocol, with no libpq and no threads; SCRAM logins.
+    `ez_pg_tls` adds TLS, for a database on another machine: the server's certificate is checked
+    unless you say otherwise, and channel binding ties the login to it.
   - `ez_sqlc` turns named queries in `.sql` files into typed C functions, checked against the
     schema at build time.
 - **Security** (`<ez/security.h>`): sessions shared by every worker, sign-in and roles,
@@ -136,8 +138,8 @@ Optional software, each skipped (with a message) when it isn't installed:
 |---------------------------------|-----------------------------------------------------------|
 | `libsqlite3-dev`                | the `ez_sqlite` add-on, `ez_sqlc`, and their tests        |
 | `libsodium-dev`                 | the `ez_password` add-on (Argon2id) and its test          |
-| `libssl-dev`                    | the `ez_tls` add-on (HTTPS) and its test                  |
-| `postgresql`                    | the test of the `ez_pg` add-on against a real server      |
+| `libssl-dev`                    | the `ez_tls` (HTTPS) and `ez_pg_tls` add-ons, their tests |
+| `postgresql`                    | the tests of `ez_pg` and `ez_pg_tls` with a real server   |
 | `pkg-config libllhttp-dev`      | the parser comparison fuzzer and the benchmark            |
 
 The PostgreSQL add-on itself needs nothing extra.
@@ -250,7 +252,7 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
 ## Tests
 
-`ctest` runs sixteen suites (fewer when optional software is missing). The first three:
+`ctest` runs seventeen suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
   - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
@@ -288,7 +290,8 @@ The others each start a real server where they can: **async** (the run modes), *
 **db** (the database layer with SQLite), **queries** and **sqlc** (generated query code, and
 `ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
 the protocol), **pg_real** (the same add-on against a real PostgreSQL, which the test starts for
-itself in a temporary folder), **security** (sessions across workers, sign-in, CSRF, rate limits),
+itself in a temporary folder), **pg_tls** (Postgres over TLS, with someone in between who listens
+in or plays the server), **security** (sessions across workers, sign-in, CSRF, rate limits),
 **password**, **websocket** (a hand-written client: framing, errors, publishing across workers,
 shutdown), **tls** (an OpenSSL client: versions, ciphers, both key types, tickets across
 workers, reloads, redirects, and the key's absence from every worker's memory), **sandbox** (what a worker may and may not do) and **dev** (reloading and restarting).
@@ -348,7 +351,7 @@ src/websocket.c        WebSocket frames, topics, publishing across workers
 src/sandbox.c          seccomp filter and Landlock
 src/dev.c              --dev: watching files, restarting, the reload script
 addons/sqlite/         the SQLite driver
-addons/pg/             the PostgreSQL driver
+addons/pg/             the PostgreSQL driver, and TLS for it
 addons/password/       Argon2id password hashing
 addons/tls/            HTTPS with OpenSSL, and the key process
 tools/ez_cspc.c        the page compiler (.csp to C)

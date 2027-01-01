@@ -7,14 +7,13 @@
  * Usage: ez_tls_test path/to/ez_tls_app */
 #include "testlib.h"
 
+#include "certlib.h"
+
 #include <ftw.h>
 #include <pwd.h>
 #include <openssl/core_names.h>
 #include <openssl/err.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
 #include <openssl/ssl.h>
-#include <openssl/x509v3.h>
 
 #define LOG "tls-server.log"
 
@@ -38,53 +37,11 @@ static char ec_pem_line[80];
 static EVP_PKEY *ca_key;
 static X509 *ca_cert;
 
-static bool add_ext(X509 *x, X509 *issuer, int nid, const char *value)
-{
-    X509V3_CTX v3;
-    X509V3_set_ctx_nodb(&v3);
-    X509V3_set_ctx(&v3, issuer, x, NULL, NULL, 0);
-    X509_EXTENSION *e = X509V3_EXT_nconf_nid(NULL, &v3, nid, value);
-    bool ok = e && X509_add_ext(x, e, -1);
-    X509_EXTENSION_free(e);
-    return ok;
-}
-
 /* A certificate for key: the CA's own (self-signed) when ca, else one for localhost from the CA. */
 static X509 *make_cert(EVP_PKEY *key, const char *cn, long serial, bool ca)
 {
-    X509 *x = X509_new();
-    if (!x)
-        return NULL;
-    X509 *issuer = ca ? x : ca_cert;
-    bool ok = X509_set_version(x, X509_VERSION_3) && ASN1_INTEGER_set(X509_get_serialNumber(x), serial) &&
-              X509_gmtime_adj(X509_getm_notBefore(x), -3600) &&
-              X509_gmtime_adj(X509_getm_notAfter(x), 30L * 86400) && X509_set_pubkey(x, key) &&
-              X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC, (const unsigned char *)cn,
-                                         -1, -1, 0) &&
-              X509_set_issuer_name(x, X509_get_subject_name(issuer)) &&
-              add_ext(x, issuer, NID_basic_constraints, ca ? "critical,CA:TRUE" : "CA:FALSE") &&
-              add_ext(x, issuer, NID_subject_key_identifier, "hash");
-    if (ok && ca)
-        ok = add_ext(x, issuer, NID_key_usage, "critical,keyCertSign,cRLSign");
-    else if (ok)
-        ok = add_ext(x, issuer, NID_subject_alt_name, "DNS:localhost") &&
-             add_ext(x, issuer, NID_ext_key_usage, "serverAuth") &&
-             add_ext(x, issuer, NID_authority_key_identifier, "keyid");
-    if (!ok || X509_sign(x, ca ? key : ca_key, EVP_sha256()) <= 0) {
-        X509_free(x);
-        return NULL;
-    }
-    return x;
-}
-
-static bool write_pem(const char *path, X509 *a, X509 *b, EVP_PKEY *key)
-{
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return false;
-    bool ok = (!a || PEM_write_X509(f, a)) && (!b || PEM_write_X509(f, b)) &&
-              (!key || PEM_write_PrivateKey(f, key, NULL, NULL, 0, NULL, NULL));
-    return fclose(f) == 0 && ok;
+    return ca ? issue_cert(key, cn, serial, NULL, 30, NULL, key, EVP_sha256())
+              : issue_cert(key, cn, serial, "DNS:localhost", 30, ca_cert, ca_key, EVP_sha256());
 }
 
 /* A leaf certificate and key from the CA, as a chain file (leaf, then CA) and a key file. */

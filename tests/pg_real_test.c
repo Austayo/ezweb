@@ -3,95 +3,36 @@
  * of the server, and then an app in inline and coroutine mode. pg_test.c covers what a real server
  * can't be made to do, such as misbehaving.
  *
- *   ez_pg_real_test path/to/postgresql/bin path/to/ez_pg_app
- *
- * PostgreSQL won't run as root, so as root it's run as the user postgres, or else nobody. */
+ *   ez_pg_real_test path/to/postgresql/bin path/to/ez_pg_app */
 #include "ez_internal.h"
 #include "testlib.h"
 
-#include <dirent.h>
+#include "pg_server.h"
+
 #include <ez/pg.h>
-#include <grp.h>
 #include <math.h>
-#include <pwd.h>
-#include <sys/prctl.h>
 
 #define PASSWORD "s3cret pa\\'ss"  /* in a conninfo: s3cret pa'ss */
 #define BAD_LOGIN "password authentication failed"
 
-static const char *bin, *app_exe;
-static char dir[64], conninfo[512];
-static int pg_port;
-static pid_t pg_pid = -1;
-static uid_t pg_uid;
-static gid_t pg_gid;
+static const char *app_exe;
+static char conninfo[512];
 static ez_app app;
 static ez_db *db, *db1; /* two connections, and one */
 
-/* ---- The server ---- */
-
-/* Starts a program from PostgreSQL's bin folder as the right user, its output going to log. It looks
- * for the rest of PostgreSQL beside args[0], which becomes its full path. */
-static pid_t spawn(const char *args[], const char *log)
+/* Each way of logging in has a user of its own. */
+static bool make_cluster(const char *bin)
 {
-    char exe[512], out[128];
-    snprintf(exe, sizeof exe, "%s/%s", bin, args[0]);
-    snprintf(out, sizeof out, "%s/%s", dir, log);
-    pid_t pid = fork();
-    if (pid != 0)
-        return pid;
-    if (geteuid() == 0 && (setgroups(0, NULL) != 0 || setgid(pg_gid) != 0 || setuid(pg_uid) != 0))
-        _exit(126);
-    prctl(PR_SET_PDEATHSIG, SIGINT); /* not left running if the test dies */
-    int fd = open(out, O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (fd >= 0) {
-        dup2(fd, STDOUT_FILENO);
-        dup2(fd, STDERR_FILENO);
-    }
-    if (chdir(dir) != 0)
-        _exit(126);
-    args[0] = exe;
-    execv(exe, (char *const *)args);
-    _exit(127);
-}
-
-static void show_log(const char *log)
-{
-    char path[128], line[512];
-    snprintf(path, sizeof path, "%s/%s", dir, log);
-    FILE *f = fopen(path, "r");
-    while (f && fgets(line, sizeof line, f))
-        fprintf(stderr, "  %s: %s", log, line);
-    if (f)
-        fclose(f);
-}
-
-static bool make_cluster(void)
-{
-    char data[96], hba[128], me[64];
-    snprintf(data, sizeof data, "%s/data", dir);
-    const char *args[] = { "initdb", "-D", data, "-U", "ezadmin", "-A", "trust", "-E", "UTF8",
-                                 "--locale=C", "-N", NULL };
-    int st = -1;
-    pid_t pid = spawn(args, "initdb.log");
-    if (pid < 0 || waitpid(pid, &st, 0) != pid || st != 0) {
-        show_log("initdb.log");
-        return false;
-    }
-    /* Each way of logging in has a user of its own. */
     struct passwd *pw = getpwuid(geteuid());
-    snprintf(me, sizeof me, "%s", pw ? pw->pw_name : "root");
-    snprintf(hba, sizeof hba, "%s/pg_hba.conf", data);
-    FILE *f = fopen(hba, "w");
-    if (!f)
-        return false;
-    static const char *const ways[][2] = {
-        { "ez_scram", "scram-sha-256" }, { "ez_md5", "md5" }, { "ez_plain", "password" }, { "all", "trust" }
-    };
-    fprintf(f, "local all \"%s\" peer\n", me);
-    for (int i = 0; i < 4; i++)
-        fprintf(f, "local all %s %s\nhost all %s 127.0.0.1/32 %s\n", ways[i][0], ways[i][1], ways[i][0], ways[i][1]);
-    return fclose(f) == 0;
+    char hba[1024];
+    snprintf(hba, sizeof hba,
+             "local all \"%s\" peer\n"
+             "local all ez_scram scram-sha-256\nhost all ez_scram 127.0.0.1/32 scram-sha-256\n"
+             "local all ez_md5 md5\nhost all ez_md5 127.0.0.1/32 md5\n"
+             "local all ez_plain password\nhost all ez_plain 127.0.0.1/32 password\n"
+             "local all all trust\nhost all all 127.0.0.1/32 trust\n",
+             pw ? pw->pw_name : "root");
+    return pg_make_cluster(bin, hba);
 }
 
 static ez_db *add_db(const char *extra, unsigned pool)
@@ -107,36 +48,6 @@ static long long one(ez_db *d, const char *sql)
     long long v = rows ? ez_rows_int(rows, 0, 0) : -1;
     ez_rows_free(rows);
     return v;
-}
-
-static bool start_pg(void)
-{
-    char data[96], port_s[16];
-    snprintf(data, sizeof data, "%s/data", dir);
-    snprintf(port_s, sizeof port_s, "%d", pg_port);
-    const char *args[] = { "postgres", "-D", data, "-k", dir, "-p", port_s, "-c", "listen_addresses=127.0.0.1",
-                                 "-c", "fsync=off", NULL };
-    pg_pid = spawn(args, "postgres.log");
-    ez_db *d = add_db("user=ezadmin dbname=postgres", 1);
-    for (int i = 0; i < 300; i++) {
-        if (one(d, "SELECT 1") == 1)
-            return true;
-        if (waitpid(pg_pid, NULL, WNOHANG) == pg_pid)
-            break;
-        sleep_ms(100);
-    }
-    pg_pid = -1;
-    show_log("postgres.log");
-    return false;
-}
-
-static void stop_pg(void)
-{
-    if (pg_pid > 0) {
-        kill(pg_pid, SIGINT); /* "fast": ends its connections rather than waiting for them */
-        waitpid(pg_pid, NULL, 0);
-        pg_pid = -1;
-    }
 }
 
 /* ---- Checks ---- */
@@ -447,9 +358,9 @@ static void test_migrations(void)
 static void test_restart(void)
 {
     CHECK(one(db, "SELECT 1") == 1 && one(db1, "SELECT 1") == 1);
-    stop_pg();
+    pg_stop_server();
     CHECK(one(db, "SELECT 1") == -1);
-    CHECK(start_pg());
+    CHECK(pg_start_server(NULL));
     int failed = 0;
     while (failed < 5 && one(db, "SELECT count(*) FROM notes") != 2)
         failed++;
@@ -552,54 +463,18 @@ static void test_server_coroutine(void)
     CHECK(stop_server(5000) == 0);
 }
 
-static void remove_tree(const char *path)
-{
-    DIR *d = opendir(path);
-    if (!d)
-        return;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-            continue;
-        char p[512];
-        snprintf(p, sizeof p, "%s/%s", path, e->d_name);
-        if (e->d_type == DT_DIR)
-            remove_tree(p);
-        else
-            unlink(p);
-    }
-    closedir(d);
-    rmdir(path);
-}
-
 int main(int argc, char **argv)
 {
     if (argc < 3) {
         fprintf(stderr, "usage: %s path/to/postgresql/bin path/to/ez_pg_app\n", argv[0]);
         return 2;
     }
-    bin = argv[1];
     app_exe = argv[2];
     signal(SIGPIPE, SIG_IGN);
     unsetenv("PGUSER");
     unsetenv("PGPASSWORD");
-    snprintf(dir, sizeof dir, "/tmp/ez-pg-real-XXXXXX");
-    if (!mkdtemp(dir))
-        return 1;
-    if (geteuid() == 0) {
-        struct passwd *pw = getpwnam("postgres");
-        if (!pw)
-            pw = getpwnam("nobody");
-        if (!pw || chown(dir, pw->pw_uid, pw->pw_gid) != 0) {
-            fprintf(stderr, "no user to run PostgreSQL as\n");
-            return 1;
-        }
-        pg_uid = pw->pw_uid;
-        pg_gid = pw->pw_gid;
-    }
-    pg_port = pick_port();
-    if (!make_cluster() || !start_pg()) {
-        fprintf(stderr, "can't start PostgreSQL from %s\n", bin);
+    if (!make_cluster(argv[1]) || !pg_start_server(NULL)) {
+        fprintf(stderr, "can't start PostgreSQL from %s\n", argv[1]);
         remove_tree(dir);
         return 1;
     }
@@ -617,7 +492,7 @@ int main(int argc, char **argv)
     RUN(test_server_coroutine);
 
     ez_db_free_all(&app);
-    stop_pg();
+    pg_stop_server();
     remove_tree(dir);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

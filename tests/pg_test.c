@@ -143,7 +143,11 @@ static void test_conninfo(void)
     CHECK(strcmp(p.application_name, "shop") == 0 && p.connect_timeout == 3);
     CHECK(ez_pg_parse_conninfo("user=bob", &p, err, sizeof err) == 0 && strcmp(p.dbname, "bob") == 0);
     CHECK(ez_pg_parse_conninfo("user=bob sslmode=disable", &p, err, sizeof err) == 0);
-    CHECK(ez_pg_parse_conninfo("user=bob sslmode=require", &p, err, sizeof err) == -1 && strstr(err, "TLS"));
+    CHECK(ez_pg_parse_conninfo("user=bob sslmode=verify-full sslrootcert=/etc/ca.pem channel_binding=require", &p, err,
+                               sizeof err) == 0);
+    CHECK(p.sslmode == EZ_PG_SSL_VERIFY_FULL && strcmp(p.sslrootcert, "/etc/ca.pem") == 0);
+    CHECK(p.channel_binding == EZ_PG_BINDING_REQUIRE);
+    CHECK(ez_pg_parse_conninfo("user=bob channel_binding=maybe", &p, err, sizeof err) == -1);
     CHECK(ez_pg_parse_conninfo("user=bob sslmode=sometimes", &p, err, sizeof err) == -1);
     CHECK(ez_pg_parse_conninfo("user=bob colour=blue", &p, err, sizeof err) == -1 && strstr(err, "colour"));
     CHECK(ez_pg_parse_conninfo("user=bob port=70000", &p, err, sizeof err) == -1);
@@ -165,7 +169,7 @@ static void test_md5_and_scram(void)
     /* RFC 7677 section 3: user "user", password "pencil". */
     char final[512], err[128];
     uint8_t sig[32];
-    CHECK(ez_pg_scram_final("pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO",
+    CHECK(ez_pg_scram_final("pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "n,,", 3,
                             "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
                             final, sizeof final, sig, err, sizeof err) == 0);
     CHECK(strcmp(final, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
@@ -174,13 +178,13 @@ static void test_md5_and_scram(void)
     ez_base64_encode(sig, 32, sig64, false);
     CHECK(strcmp(sig64, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=") == 0);
     /* A server nonce that doesn't extend ours, and silly iteration counts, are refused. */
-    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "r=xyz123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", final,
+    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "n,,", 3, "r=xyz123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", final,
                             sizeof final, sig, err, sizeof err) == -1);
-    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "r=abc123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0", final,
+    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "n,,", 3, "r=abc123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0", final,
                             sizeof final, sig, err, sizeof err) == -1);
-    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "r=abc123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=999999999", final,
+    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "n,,", 3, "r=abc123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=999999999", final,
                             sizeof final, sig, err, sizeof err) == -1);
-    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "r=abc123,s=!!!,i=4096", final, sizeof final, sig, err,
+    CHECK(ez_pg_scram_final("pencil", "abc", "n=,r=abc", "n,,", 3, "r=abc123,s=!!!,i=4096", final, sizeof final, sig, err,
                             sizeof err) == -1);
 }
 

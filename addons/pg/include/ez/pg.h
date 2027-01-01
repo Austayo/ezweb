@@ -14,8 +14,9 @@
  *   password         default: $PGPASSWORD; needed for password, md5 and scram-sha-256 logins
  *   connect_timeout  seconds, default 10
  *   application_name default "ezweb"
- *   sslmode          disable, allow or prefer. TLS isn't available yet, so require and verify-*
- *                    are refused rather than quietly connecting without it.
+ *   sslmode          disable, allow or prefer. This driver doesn't encrypt: asked for more (here or
+ *                    in $PGSSLMODE), it refuses rather than quietly connecting without. For a
+ *                    database on another machine, use the ez_pg_tls add-on, <ez/pg_tls.h>.
  *
  * Logins: trust, peer (over the Unix socket), password, md5 and scram-sha-256. With SCRAM the
  * server has to prove it knows the password too, so a server pretending to be yours is caught.

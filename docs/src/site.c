@@ -41,7 +41,7 @@ const site_page site_pages[] = {
       "async await coroutine callback defer inline blocking wait fd timer run mode", SITE_BUILT },
     { "Guide", "/databases", "Databases",
       "Queries, transactions and migrations, typed queries with ez_sqlc, and the SQLite and PostgreSQL add-ons.",
-      "database SQL SQLite PostgreSQL Postgres query transaction migration sqlc pool driver", SITE_BUILT },
+      "database SQL SQLite PostgreSQL Postgres query transaction migration sqlc pool driver TLS sslmode", SITE_BUILT },
     { "Guide", "/security", "Sessions, sign-in and security",
       "Sessions, signing in, roles, CSRF protection, rate limits and password hashing.",
       "session cookie sign in login logout user role protect CSRF rate limit 429 password Argon2 hash proxy", SITE_BUILT },
