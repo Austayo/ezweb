@@ -186,6 +186,8 @@ int ez_db_result_value(ez_db_result *r, size_t col, const ez_db_value *v)
             memcpy(p, v->s.ptr, v->s.len);
         p[v->s.len] = '\0';
         copy.s.ptr = p;
+    } else if (v->type == EZ_DB_BOOL) {
+        copy.type = EZ_DB_INT;
     } else if (v->type != EZ_DB_INT && v->type != EZ_DB_FLOAT) {
         copy.type = EZ_DB_NULL;
         copy.i = 0;

@@ -79,6 +79,34 @@ static void calibrate(void)
     printf("  /slow?n=%lld takes %llu ms\n", slow_n, (unsigned long long)slow_ms);
 }
 
+/* Reads the answers to n slow queries sent together at t0, in that order, to a pool of one, and
+ * checks that they took turns: each then comes about as long after the last as the first took, where
+ * two that ran side by side come almost together. They're measured against each other, not slow_ms,
+ * as the machine may be faster now than it was for calibrate(). */
+static void check_turns(client *cs, int n, const char *want, uint64_t t0)
+{
+    uint64_t first = 0, last = t0;
+    for (int i = 0; i < n; i++) {
+        CHECK(read_body(&cs[i], 200, want));
+        uint64_t t = now_ms(), took = t - last;
+        last = t;
+        if (i == 0)
+            first = took;
+        else if (took < first / 3)
+            fprintf(stderr, "  answer %d came %llu ms after the one before; the first took %llu\n", i + 1,
+                    (unsigned long long)took, (unsigned long long)first);
+        CHECK(took >= first / 3);
+        client_close(&cs[i]);
+    }
+}
+
+/* An answer, or the start of one, has come. */
+static bool answered(const client *c)
+{
+    struct pollfd p = { .fd = c->fd, .events = POLLIN };
+    return c->len > 0 || poll(&p, 1, 0) == 1;
+}
+
 /* ---- Both modes ---- */
 
 static void test_basics(void)
@@ -175,14 +203,10 @@ static void test_callback_queue(void)
     char path[64], want[64];
     slow_path(path, sizeof path, "/cb-pool");
     snprintf(want, sizeof want, "cb counted %lld", slow_n);
-    client a, b;
+    client cs[2];
     uint64_t t0 = now_ms();
-    CHECK(send_get(&a, path) && send_get(&b, path));
-    CHECK(read_body(&a, 200, want));
-    CHECK(read_body(&b, 200, want));
-    CHECK(now_ms() - t0 >= slow_ms * 3 / 2);
-    client_close(&a);
-    client_close(&b);
+    CHECK(send_get(&cs[0], path) && send_get(&cs[1], path));
+    check_turns(cs, 2, want, t0);
 }
 
 /* ---- Inline ---- */
@@ -195,9 +219,8 @@ static void test_inline_blocks(void)
     client a;
     CHECK(send_get(&a, path));
     sleep_ms(30);
-    uint64_t t0 = now_ms();
     CHECK(page_has("/fast", 200, "fast"));
-    CHECK(now_ms() - t0 >= slow_ms / 2);
+    CHECK(answered(&a)); /* the worker finished the slow one first */
     CHECK(read_body(&a, 200, want));
     client_close(&a);
 }
@@ -234,11 +257,7 @@ static void test_coroutine_pool_wait(void)
     uint64_t t1 = now_ms();
     CHECK(page_has("/fast", 200, "fast"));
     CHECK(now_ms() - t1 < slow_ms / 2);
-    for (int i = 0; i < 3; i++) {
-        CHECK(read_body(&cs[i], 200, want));
-        client_close(&cs[i]);
-    }
-    CHECK(now_ms() - t0 >= slow_ms * 5 / 2);
+    check_turns(cs, 3, want, t0);
 }
 
 /* Coroutines and callbacks waiting for the same connection both get it. */

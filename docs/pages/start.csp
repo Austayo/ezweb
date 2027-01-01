@@ -15,10 +15,11 @@
     <tr><td><code>libsqlite3-dev</code></td><td>The SQLite add-on and <code>ez_sqlc</code> (see <a href="/databases">Databases</a>)</td></tr>
     <tr><td><code>libsodium-dev</code></td><td>The password hashing add-on (see <a href="/security#passwords">Security</a>)</td></tr>
     <tr><td><code>libssl-dev</code></td><td>The HTTPS add-on, with OpenSSL 3 (see <a href="/https">HTTPS</a>)</td></tr>
+    <tr><td><code>postgresql</code></td><td>Testing the PostgreSQL add-on against a real server (see <a href="/testing">Testing</a>)</td></tr>
     <tr><td><code>pkg-config libllhttp-dev</code></td><td>The parser comparison fuzzer and the benchmark (see <a href="/testing#fuzz">Testing</a>)</td></tr>
   </tbody>
 </table>
-<p>The PostgreSQL add-on needs nothing extra.</p>
+<p>The PostgreSQL add-on itself needs nothing extra.</p>
 <p>On Windows, install Debian first from an administrator PowerShell with <code>wsl --install -d Debian</code>, then run everything on this page inside it. Keep the source on the Linux side or under <code>/mnt/</code>; both work, though builds are faster on the Linux side.</p>
 
 <h2 id="build">Build and test ezweb</h2>

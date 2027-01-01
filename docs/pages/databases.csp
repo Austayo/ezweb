@@ -121,7 +121,7 @@ db = ez_db_add(app, ez_pg_driver(), "dbname=shop user=shop", 8);</code></pre>
 </table>
 <ul>
   <li>Logins: trust, peer (over the Unix socket), password, md5 and scram-sha-256. With SCRAM the server has to prove it knows the password too, so a server pretending to be yours is caught.</li>
-  <li>Integers go as <code>int8</code>, floats as <code>float8</code>, blobs as <code>bytea</code>, and text as "unknown", so Postgres reads it as whatever the statement needs. Results come back as text and are converted: integers, floats and booleans become numbers, <code>bytea</code> becomes a blob, and everything else (numeric, dates, json, uuid) stays text.</li>
+  <li>Integers go as <code>int8</code>, floats as <code>float8</code>, blobs as <code>bytea</code>, and text and booleans as "unknown", so Postgres reads them as whatever the statement needs. Results come back as text and are converted: integers, floats and booleans become numbers, <code>bytea</code> becomes a blob, and everything else (numeric, dates, json, uuid) stays text.</li>
   <li><code>ez_rows_last_id()</code> is always 0: use <code>RETURNING id</code>.</li>
 </ul>
 
