@@ -436,6 +436,8 @@ static db_slot *pinned_slot(ez_db *db, const ez_req *req)
     return NULL;
 }
 
+static void hand_over(ez_db *db);
+
 /* A free connection, opening one if the pool has room. NULL when all are busy (would_wait set)
  * or opening failed (err filled in). */
 static db_slot *try_acquire(ez_db *db, bool *would_wait, char *err, size_t errlen)
@@ -458,14 +460,18 @@ static db_slot *try_acquire(ez_db *db, bool *would_wait, char *err, size_t errle
         *would_wait = true;
         return NULL;
     }
-    s->conn = db->drv->open(db->conninfo, err, errlen);
-    if (!s->conn) {
-        if (!*err)
-            snprintf(err, errlen, "can't connect to the database");
-        return NULL;
-    }
+    /* (Its place is taken first: opening one can wait, and others come here meanwhile.) */
     s->busy = true;
     s->close_after = false;
+    void *conn = db->drv->open(db->conninfo, err, errlen);
+    if (!conn) {
+        if (!*err)
+            snprintf(err, errlen, "can't connect to the database");
+        s->busy = false;
+        hand_over(db); /* (whoever was waiting for a place tries for themselves) */
+        return NULL;
+    }
+    s->conn = conn;
     return s;
 }
 
