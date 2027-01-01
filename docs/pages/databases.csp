@@ -105,7 +105,11 @@ add_job(req, db, customer, EZ_LIT("Hem trousers"), &amp;price);   <span class="c
 <h2 id="postgres">PostgreSQL</h2>
 <pre><code><span class="k">#include</span> &lt;ez/pg.h&gt;
 db = ez_db_add(app, ez_pg_driver(), "dbname=shop user=shop", 8);</code></pre>
-<p><code>ez_pg</code> speaks Postgres's wire protocol itself, so it needs no libpq, and works the socket directly with no extra threads. <code>conninfo</code> is libpq's <code>key=value</code> form, with values containing spaces in single quotes:</p>
+<p><code>ez_pg</code> speaks Postgres's wire protocol itself, so it needs no libpq, and works the socket directly with no extra threads. The connection string is libpq's <code>key=value</code> form, as above, with values containing spaces in single quotes; or an address, the way hosted databases give them, which libpq reads the same way:</p>
+<pre><code>postgres://user:password@host:port/dbname?key=value&amp;key=value
+
+db = ez_db_add(app, ez_pg_driver(), getenv("DATABASE_URL"), 8);</code></pre>
+<p>Every part is optional (with no <code>$DATABASE_URL</code> at all, they all are), and it may start with <code>postgresql://</code> too. Characters that mean something in an address are written as <code>%</code> and two hex digits: in a password, <code>@@</code> is <code>%40</code>, <code>/</code> is <code>%2F</code>, <code>:</code> is <code>%3A</code> and <code>%</code> is <code>%25</code>. An address where that seems to have been forgotten is refused, with a message that doesn't show it, rather than having part of the password looked up as a host. Only one host can be given. The keys, in either form:</p>
 <table>
   <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>
@@ -140,7 +144,7 @@ db = ez_db_add(app, ez_pg_tls_driver(), "host=db.example.com dbname=shop user=sh
     <tr><td><code>disable</code></td><td>Don't encrypt.</td></tr>
   </tbody>
 </table>
-<p>If a provider's connection string says <code>sslmode=require</code>, try without it first: if their certificate is from a public CA the default works, and checks more.</p>
+<p>If a provider's address ends in <code>?sslmode=require</code>, try without it first: if their certificate is from a public CA the default works, and checks more.</p>
 <ul>
   <li><strong><code>sslrootcert</code></strong> is a file with the certificates of the CAs to trust, in PEM: many hosted databases have one to download. Without it, or as <code>system</code>, <code>verify-full</code> trusts the CAs this machine does. When the <a href="/sandbox">sandbox</a> is on, the file is allowed automatically.</li>
   <li><strong><code>channel_binding</code></strong> is <code>prefer</code> (the default), <code>require</code> or <code>disable</code>. With a scram-sha-256 login it ties the password to the server's certificate, so that someone in between with another certificate is found out even with <code>sslmode=require</code>. <code>require</code> refuses every login that isn't tied like that.</li>

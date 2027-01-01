@@ -5,7 +5,15 @@
  *   #include <ez/pg.h>
  *   db = ez_db_add(app, ez_pg_driver(), "dbname=shop user=shop", 4);
  *
- * conninfo is libpq's key=value form; values with spaces go in single quotes:
+ * conninfo is an address, as hosted databases give them, or libpq's key=value form:
+ *
+ *   postgres://user:password@host:port/dbname?key=value&key=value
+ *   host=... user=... dbname=...      (values with spaces go in single quotes)
+ *
+ * Every part of an address is optional, and it may start with postgresql:// as well. libpq reads them
+ * the same way, so what's in $DATABASE_URL can go straight in. In a part, %XX stands for a character
+ * that means something in an address: a password's @ has to be %40, its / %2F, its : %3A and its % %25.
+ * One host only. The keys, in either form:
  *   host             a directory holding the Unix socket (default /run/postgresql), or a host
  *                    name or address for TCP
  *   port             default 5432

@@ -116,6 +116,12 @@ static void test_logins(void)
         snprintf(who, sizeof who, "user=%s dbname=shop password=''", users[i]);
         CHECK(fails(add_db(who, 1), "SELECT 1", "wants a password"));
     }
+    /* The same as an address, over TCP and then the Unix socket. */
+    snprintf(conninfo, sizeof conninfo, "postgres://ez_scram:s3cret%%20pa%%27ss@127.0.0.1:%d/shop", pg_port);
+    CHECK(gives(ez_db_add(&app, ez_pg_driver(), conninfo, 1), "SELECT current_user", NULL, 0, "ez_scram"));
+    snprintf(conninfo, sizeof conninfo, "postgresql:///shop?host=%s&port=%d&user=ez_scram&password=s3cret%%20pa%%27ss", dir,
+             pg_port);
+    CHECK(gives(ez_db_add(&app, ez_pg_driver(), conninfo, 1), "SELECT current_user", NULL, 0, "ez_scram"));
     /* Peer: nothing but who's running this. */
     struct passwd *pw = getpwuid(geteuid());
     if (pw) {

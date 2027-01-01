@@ -403,6 +403,19 @@ static void test_modes(void)
     CHECK(encrypted("host=localhost user=ez_md5 password=s3cret sslmode=require") == 1);
     CHECK(encrypted("host=localhost user=ez_plain password=s3cret sslmode=require") == 1);
     CHECK(refused("host=localhost user=ez_scram password=nope sslmode=require", "password authentication failed"));
+    /* An address, as hosted databases give them. */
+    static const char *const asks[] = { "sslmode=require&channel_binding=require", "sslmode=require", "ssl=true" };
+    for (int i = 0; i < 3; i++) {
+        char url[512];
+        snprintf(url, sizeof url, "postgresql://ez_scram:s3cret@localhost:%d/postgres?%s", pg_port, asks[i]);
+        CHECK(runs(ez_db_add(&app, ez_pg_tls_driver(), url, 1), "SELECT 1"));
+        snprintf(url, sizeof url, "postgresql://ez_scram:s3cret@localhost:%d/postgres?sslrootcert=%s", pg_port,
+                 i ? ca_file : other_ca_file);
+        d = ez_db_add(&app, ez_pg_tls_driver(), url, 1);
+        rows = ez_db_query(NULL, d, "SELECT 1", NULL, 0);
+        CHECK(i ? rows != NULL : !rows && strstr(ez_db_error(NULL), "isn't trusted"));
+        ez_rows_free(rows);
+    }
     /* From the environment, where conninfo doesn't say. */
     setenv("PGSSLROOTCERT", ca_file, 1);
     CHECK(encrypted(scram("")) == 1);

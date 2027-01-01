@@ -156,6 +156,93 @@ static void test_conninfo(void)
     CHECK(ez_pg_parse_conninfo("user", &p, err, sizeof err) == -1);
 }
 
+/* postgres:// addresses, which libpq reads the same way. */
+static void test_addresses(void)
+{
+    static const struct {
+        const char *url, *host, *port, *user, *password, *dbname; /* NULL: the default */
+    } good[] = {
+        { "postgres://ann:pw@db.example.com:6543/shop", "db.example.com", "6543", "ann", "pw", "shop" },
+        { "postgresql://ann@localhost", "localhost", NULL, "ann", NULL, "ann" },
+        { "postgres://", NULL, NULL, NULL, NULL, NULL },
+        { "postgres:///shop", NULL, NULL, NULL, NULL, "shop" },
+        { "postgres://localhost:/", "localhost", NULL, NULL, NULL, NULL },
+        { "postgres://ann:@localhost/shop", "localhost", NULL, "ann", NULL, "shop" },
+        { "postgres://a%40b:p%40s%2Fs%3A%25%20%27x@h/my%20db", "h", NULL, "a@b", "p@s/s:% 'x", "my db" },
+        { "postgres://ann:a:b?c#d@h/shop", "h", NULL, "ann", "a:b?c#d", "shop" },
+        { "postgres://ann:pw@[2001:db8::1]:7/shop", "2001:db8::1", "7", "ann", "pw", "shop" },
+        { "postgres://[::1]?user=ann", "::1", NULL, "ann", NULL, "ann" },
+        { "postgres://ann@%2Fvar%2Frun%2Fpg/shop", "/var/run/pg", NULL, "ann", NULL, "shop" },
+        { "postgres:///shop?host=/tmp&port=7&user=ann&password=b%26c", "/tmp", "7", "ann", "b&c", "shop" },
+        { "postgres://ann@h/a/b?dbname=c", "h", NULL, "ann", NULL, "c" },
+    };
+    ez_pg_params p, d;
+    char err[256];
+    CHECK(ez_pg_parse_conninfo("", &d, err, sizeof err) == 0);
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        err[0] = '\0';
+        bool ok = ez_pg_parse_conninfo(good[i].url, &p, err, sizeof err) == 0 &&
+                  strcmp(p.host, good[i].host ? good[i].host : d.host) == 0 &&
+                  strcmp(p.port, good[i].port ? good[i].port : d.port) == 0 &&
+                  strcmp(p.user, good[i].user ? good[i].user : d.user) == 0 &&
+                  strcmp(p.password, good[i].password ? good[i].password : d.password) == 0 &&
+                  strcmp(p.dbname, good[i].dbname ? good[i].dbname : d.dbname) == 0;
+        if (!ok)
+            fprintf(stderr, "  %s: %s\n", good[i].url, *err ? err : "read wrongly");
+        CHECK(ok);
+    }
+    CHECK(ez_pg_parse_conninfo("postgres://h/db?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem&channel_binding=require"
+                               "&connect_timeout=3&application_name=the%20till", &p, err, sizeof err) == 0);
+    CHECK(p.sslmode == EZ_PG_SSL_VERIFY_FULL && p.channel_binding == EZ_PG_BINDING_REQUIRE && p.connect_timeout == 3);
+    CHECK(strcmp(p.sslrootcert, "/etc/ca.pem") == 0 && strcmp(p.application_name, "the till") == 0);
+    CHECK(ez_pg_parse_conninfo("postgres://h/db?ssl=true", &p, err, sizeof err) == 0 && p.sslmode == EZ_PG_SSL_REQUIRE);
+
+    /* Refused, with a reason that never shows any of the password. In the first few it wasn't encoded:
+     * read on regardless, part of it would be the host, and be looked up and logged. */
+    static const char *const bad[][2] = {
+        { "postgres://ann:s3c@ret@h/shop", "write @ as %40" },
+        { "postgres://ann:s3c/ret@h/shop", "/ as %2F" },
+        { "postgres://ann:123/s3cret@h/shop", "write @ as %40" },
+        { "postgres://ann:12/a?s3cret@h/shop=1", "part of a password" },
+        { "postgres://ann:s3cret%zz@h/shop", "the password in the postgres:// address has a %" },
+        { "postgres://ann:s3cret%00@h/shop", "the password in the postgres:// address has a %" },
+        { "postgres://ann:s3cret%4@h/shop", "the password in the postgres:// address has a %" },
+        { "postgres://ann:s3c ret@h/shop", "the password in the postgres:// address has a space" },
+        { "postgres://ann:s3cret@h/shop\n", "the dbname in the postgres:// address has a space or line break" },
+        { "postgres://ann:s3cret@h1,h2/shop", "several hosts" },
+        { "postgres://ann:s3cret@h:5432,h2/shop", "several hosts" },
+        { "postgres://ann:s3cret@h:0/shop", "port should be" },
+        { "postgres://ann:s3cret@h:70000/shop", "port should be" },
+        { "postgres://ann:s3cret@h:54x/shop", "port should be" },
+        { "postgres://ann:s3cret@[::1/shop", "isn't complete" },
+        { "postgres://ann:s3cret@[::1]x/shop", "isn't complete" },
+        { "postgres://ann:s3cret@[]/shop", "isn't complete" },
+        { "postgres://ann:s3cret@h/shop?sslmode", "should be key=value" },
+        { "postgres://ann:s3cret@h/shop?=1", "should be key=value" },
+        { "postgres://ann:s3cret@h/shop?port=1&&user=a", "should be key=value" },
+        { "postgres://ann:s3cret@h/shop?user=", "is empty" },
+        { "postgres://ann:s3cret@h/shop?colour=blue", "unknown key \"colour\"" },
+        { "postgres://ann:s3cret@h/shop?sslmode=sometimes", "isn't a known mode" },
+        { "mysql://ann:s3cret@h/shop", "starts with postgres://" },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        err[0] = '\0';
+        bool ok = ez_pg_parse_conninfo(bad[i][0], &p, err, sizeof err) == -1 && strstr(err, bad[i][1]) &&
+                  !strstr(err, "s3c") && !strstr(err, "cret");
+        if (!ok)
+            fprintf(stderr, "  %s: %s\n", bad[i][0], *err ? err : "accepted");
+        CHECK(ok);
+    }
+    /* As long as it may be, and one more. */
+    char url[400], long_pw[257];
+    memset(long_pw, 'x', 256);
+    long_pw[256] = '\0';
+    snprintf(url, sizeof url, "postgres://ann:%s@h", long_pw + 1);
+    CHECK(ez_pg_parse_conninfo(url, &p, err, sizeof err) == 0 && strlen(p.password) == 255);
+    snprintf(url, sizeof url, "postgres://ann:%s@h", long_pw);
+    CHECK(ez_pg_parse_conninfo(url, &p, err, sizeof err) == -1 && strstr(err, "too long"));
+}
+
 static void test_md5_and_scram(void)
 {
     char hex[33];
@@ -549,6 +636,7 @@ int main(int argc, char **argv)
         return 1;
 
     RUN(test_conninfo);
+    RUN(test_addresses);
     RUN(test_md5_and_scram);
     RUN(test_logins);
     RUN(test_types);
