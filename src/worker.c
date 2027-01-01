@@ -903,6 +903,8 @@ static void run_ready(worker *w)
         conn *c = ws->conn;
         if (c && c->state == C_WS)
             ws_flush(w, c);
+        if (c && c->state == C_WS && c->ws->raw && c->in_len && !c->ws->held)
+            ws_process(w, c);
     }
     /* Each stream once: one whose client keeps up could otherwise go on for as long as it has more,
      * with everyone else waiting. What's left is for the next time round the loop. */
@@ -927,7 +929,7 @@ static void run_ready(worker *w)
         c->again = false;
         if (c->state == C_READING)
             on_readable(w, c);
-        else if (c->state == C_WS && !c->ws->busy && !c->ws->read_done)
+        else if (c->state == C_WS && !c->ws->busy && !c->ws->read_done && !c->ws->held)
             ws_read(w, c);
     }
 }
@@ -1513,7 +1515,7 @@ int ez_worker_ws_attach(ez_req *req, ez_ws *ws)
         return -1;
     ws->max_message = w->cfg->limits.max_body_bytes > 125 ? w->cfg->limits.max_body_bytes : 125;
     ez_buf_init(&ws->msg, ws->max_message);
-    ez_buf_init(&ws->out, w->cfg->max_response_bytes);
+    ez_buf_init(&ws->out, ws->raw ? 4 * STREAM_ENOUGH : w->cfg->max_response_bytes);
     ws->conn = t->conn;
     t->conn->ws = ws;
     return 0;
@@ -1527,6 +1529,21 @@ void ez_worker_ws_wake(ez_ws *ws)
     ws->dirty = true;
     ws->dirty_next = w->ws_dirty;
     w->ws_dirty = ws;
+}
+
+void ez_worker_ws_more(ez_ws *ws)
+{
+    ws->held = false;
+    ez_worker_ws_wake(ws);
+}
+
+void ez_worker_ws_end(ez_ws *ws)
+{
+    if (ws->read_done)
+        return;
+    ws->read_done = ws->close_sent = true;
+    ws->raw->over(ws);
+    ez_worker_ws_wake(ws);
 }
 
 static void ws_unlink_dirty(worker *w, ez_ws *ws)
@@ -1552,13 +1569,16 @@ static void ws_update(worker *w, conn *c)
     bool pending = ws->out_off < ws->out.len || c->stage_len > 0;
     /* (Not while a callback waits: its stack holds on to both. resume_task() comes back here after it.) */
     if (ws->close_sent && ws->read_done && !pending && !ws->busy) {
-        conn_close(w, c);
+        if (ws->raw)
+            start_linger(w, c); /* the client may still be sending, which mustn't cost it the end */
+        else
+            conn_close(w, c);
         return;
     }
     uint64_t now = ez_now_ms();
     if (ws->close_sent && !ws->read_done && c->deadline > now + WS_CLOSE_WAIT_MS)
         c->deadline = now + WS_CLOSE_WAIT_MS;
-    bool reading = !ws->busy && !ws->read_done;
+    bool reading = !ws->busy && !ws->read_done && !ws->held;
     uint32_t ev = (reading ? read_events(c) : 0u) | (pending ? EPOLLOUT : 0u);
     if (ev == 0)
         unregister_conn(w, c);
@@ -1589,6 +1609,7 @@ static void ws_lost(worker *w, conn *c)
 static void ws_flush(worker *w, conn *c)
 {
     ez_ws *ws = c->ws;
+    bool sent = false;
     if (c->tls) {
         if (!stage_ready(c)) {
             ws_lost(w, c);
@@ -1596,11 +1617,13 @@ static void ws_flush(worker *w, conn *c)
         }
         for (;;) {
             if (c->stage_len) {
+                size_t off = c->stage_off;
                 int r = stage_drain(w, c);
                 if (r < 0) {
                     ws_lost(w, c);
                     return;
                 }
+                sent = sent || r == 1 || c->stage_off != off;
                 if (r == 0)
                     break;
             }
@@ -1620,10 +1643,20 @@ static void ws_flush(worker *w, conn *c)
             return;
         }
         ws->out_off += (size_t)n;
+        sent = true;
     }
     if (ws->out_off == ws->out.len) {
         ez_buf_trim(&ws->out, BODY_KEEP_BYTES);
         ws->out_off = 0;
+    }
+    if (ws->raw) { /* nobody pings these: what counts is that what's sent is taken */
+        if (ws->out.len == 0 && c->stage_len == 0) {
+            c->deadline = NO_DEADLINE;
+            if (!ws->read_done)
+                ws->raw->drained(ws);
+        } else if (sent || c->deadline == NO_DEADLINE) {
+            c->deadline = ez_now_ms() + w->cfg->write_timeout_ms;
+        }
     }
     ws_update(w, c);
 }
@@ -1679,6 +1712,15 @@ static bool ws_dispatch(worker *w, conn *c, int kind)
 /* Hands buffered input to the frame reader, one message at a time. */
 static void ws_process(worker *w, conn *c)
 {
+    if (c->ws->raw) {
+        ez_ws *ws = c->ws;
+        size_t used = c->in_len && !ws->read_done ? ws->raw->bytes(ws, c->in, c->in_len) : 0;
+        memmove(c->in, c->in + used, c->in_len - used);
+        c->in_len -= used;
+        ws->held = c->in_len > 0;
+        ws_update(w, c);
+        return;
+    }
     while (c->state == C_WS && !c->ws->busy) {
         size_t used = 0;
         int r = ez_ws_parse(c->ws, (const uint8_t *)c->in, c->in_len, &used);
@@ -1694,14 +1736,15 @@ static void ws_process(worker *w, conn *c)
 
 static void ws_read(worker *w, conn *c)
 {
-    for (int i = 0; i < 8 && c->state == C_WS && !c->ws->busy && !c->ws->read_done; i++) {
+    for (int i = 0; i < 8 && c->state == C_WS && !c->ws->busy && !c->ws->read_done && !c->ws->held; i++) {
         if (c->in_len == sizeof c->in)
             break; /* can't happen: frames are consumed as they arrive */
         ssize_t n = conn_read(w, c, c->in + c->in_len, sizeof c->in - c->in_len);
         if (n > 0) {
             uint64_t now = ez_now_ms();
             c->in_len += (size_t)n;
-            c->deadline = now + WS_IDLE_MS;
+            if (!c->ws->raw)
+                c->deadline = now + WS_IDLE_MS;
             c->ws->ping_at = now + WS_PING_MS;
             ws_process(w, c);
             continue;
@@ -1727,6 +1770,15 @@ static void ws_begin(worker *w, conn *c)
     ez_ws *ws = c->ws;
     uint64_t now = ez_now_ms();
     c->state = C_WS;
+    if (ws->raw) {
+        c->deadline = NO_DEADLINE;
+        if (w->draining)
+            ez_worker_ws_end(ws);
+        else
+            ws->raw->open(ws);
+        ez_worker_ws_wake(ws); /* run_ready() goes on: with what came right behind the app's 101, and the client's request */
+        return;
+    }
     c->deadline = now + WS_IDLE_MS;
     ws->ping_at = now + WS_PING_MS;
     ws->opened = true;
@@ -1888,7 +1940,7 @@ static void check_timeouts(worker *w, uint64_t now)
             if (!c->ws->busy) {
                 if (now >= c->deadline) {
                     conn_close(w, c);
-                } else if (!c->ws->close_sent && now >= c->ws->ping_at) {
+                } else if (!c->ws->raw && !c->ws->close_sent && now >= c->ws->ping_at) {
                     ez_ws_ping(c->ws);
                     c->ws->ping_at = now + WS_PING_MS;
                 }
@@ -1933,6 +1985,8 @@ static void begin_drain(worker *w)
             on_readable(w, c);
             if (c->state == C_READING && !c->parser.in_message)
                 conn_close(w, c);
+        } else if (c->state == C_WS && c->ws->raw) {
+            ez_worker_ws_end(c->ws);
         } else if (c->state == C_WS && !c->ws->close_sent) {
             ez_ws_close(c->ws, 1001, "the server is restarting");
         }

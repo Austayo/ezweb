@@ -7,6 +7,9 @@
  * The request is written anew from its parts, never copied as bytes, and the answer is read by a
  * strict parser (http_response.c), so that the app and ezweb can't disagree about where one ends.
  *
+ * A WebSocket is an exchange too, until the app has agreed to it. From then on the two connections are a
+ * tunnel: bytes, passed on as they are, with each side read only as fast as the other one takes it.
+ *
  * Connections to the app are kept for the next request. Each may have been closed by the app at the
  * very moment it's used again, so only requests that are safe to send twice use one of those: a form
  * that's posted always gets a new connection, and is never sent again. */
@@ -35,6 +38,7 @@
 #define READ_SIZE    (32 * 1024)
 #define READS        4           /* per event, so that others get a turn */
 #define RESOLVE_MS   1000        /* looks the app's name up again at most this often */
+#define ENOUGH       (64 * 1024) /* waiting for a WebSocket's visitor: no more from the app until it's gone */
 
 typedef struct idle {
     int fd;
@@ -85,10 +89,26 @@ typedef struct exchange {
     size_t head_off, body_off;
     ez_response_parser rp;
     uint64_t deadline; /* 0: none */
+    bool websocket;    /* the visitor asks for one */
+    char accept[EZ_WS_ACCEPT_LEN]; /* and this is how the app agrees */
     struct exchange *prev, *next;
 } exchange;
 
+/* A WebSocket through to the app, once it has agreed. */
+typedef struct tunnel {
+    ez_proxy_mount *m;
+    ez_ws *ws; /* the visitor's side */
+    int fd;    /* the app's */
+    ez_watch *watch;
+    bool paused; /* the visitor has enough for now */
+    bool full;   /* so has the app */
+    bool deaf;   /* the app takes no more; it may still have said something */
+    uint64_t deadline; /* for the app to take some, when it's full; 0: none */
+    struct tunnel *prev, *next;
+} tunnel;
+
 static exchange *exchanges; /* this worker's, for the timeouts */
+static tunnel *tunnels;
 
 /* The same name, where dashes and underscores are too: what CGI, WSGI, PHP and the like make of header
  * names can't tell them apart. Compares the first n characters. */
@@ -258,25 +278,18 @@ int ez_proxy_drops_header(ez_str name, const char *user_header)
 /* Whether a Connection header among these names the header: then it was for that connection only. */
 static bool named_in_connection(const ez_header *hs, size_t n, ez_str name)
 {
-    for (size_t h = 0; h < n; h++) {
-        if (!ez_str_ieq_cstr(hs[h].name, "connection"))
-            continue;
-        ez_str v = hs[h].value;
-        for (size_t i = 0; i < v.len;) {
-            size_t j = i;
-            while (j < v.len && v.ptr[j] != ',')
-                j++;
-            size_t a = i, b = j;
-            while (a < b && (v.ptr[a] == ' ' || v.ptr[a] == '\t'))
-                a++;
-            while (b > a && (v.ptr[b - 1] == ' ' || v.ptr[b - 1] == '\t'))
-                b--;
-            if (b - a == name.len && strncasecmp(v.ptr + a, name.ptr, name.len) == 0)
-                return true;
-            i = j + 1;
-        }
-    }
-    return false;
+    return ez_headers_list(hs, n, "connection", name);
+}
+
+/* Whether the visitor asks for a WebSocket, and properly. If so, accept is what the app should say to it.
+ * Other things to switch to, such as HTTP/2, aren't passed on: the request is then an ordinary one. */
+static bool asks_for_websocket(const ez_req *req, char accept[EZ_WS_ACCEPT_LEN])
+{
+    ez_str key;
+    return req->method == EZ_GET && req->http_major == 1 && req->http_minor == 1 && req->body.len == 0 &&
+           ez_headers_list(req->headers, req->nheaders, "connection", (ez_str){ "upgrade", 7 }) &&
+           ez_headers_list(req->headers, req->nheaders, "upgrade", (ez_str){ "websocket", 9 }) &&
+           ez_req_header(req, "Sec-WebSocket-Key", &key) && ez_ws_accept_for(key, accept) == 0;
 }
 
 /* Paths that an app might take for other ones than ezweb does, and so get round ez_protect(): with
@@ -367,6 +380,8 @@ static int write_request(exchange *x, const ez_app *app)
     if (req->body.len || (req->method != EZ_GET && req->method != EZ_HEAD && req->method != EZ_OPTIONS &&
                           req->method != EZ_DELETE))
         rc |= ez_buf_printf(b, "Content-Length: %zu\r\n", req->body.len);
+    if (x->websocket)
+        rc |= ez_buf_puts(b, "Connection: Upgrade\r\nUpgrade: websocket\r\n");
     return rc | ez_buf_append(b, "\r\n", 2);
 }
 
@@ -634,17 +649,10 @@ static void visitor_done(ez_stream *out, bool complete, void *ctx)
 
 static const ez_stream_events to_visitor = { .ready = visitor_ready, .close = visitor_done };
 
-/* The app's status and headers are there. They go out once all that came along with them has been looked
- * at (answer_begun()): if that's no good, the visitor can still be told so properly. */
-static bool start_answer(exchange *x)
+/* The headers of the app's answer that are for the visitor. */
+static bool pass_headers(exchange *x)
 {
-    ez_response_parser *rp = &x->rp;
-    if (rp->status == 101) {
-        fail(x, 502, "it switched protocols without being asked");
-        return false;
-    }
-    ez_res_status(x->res, rp->status);
-    x->res->as_is = true;
+    const ez_response_parser *rp = &x->rp;
     for (size_t i = 0; i < rp->nheaders; i++) {
         ez_str name = rp->headers[i].name, value = rp->headers[i].value;
         static const char *const ours[] = { "connection", "keep-alive", "proxy-connection", "te", "trailer", "date",
@@ -662,6 +670,174 @@ static bool start_answer(exchange *x)
             return false;
         }
     }
+    return true;
+}
+
+/* ---- WebSockets ---- */
+
+static void tunnel_event(ez_watch *watch, int events, void *ctx);
+
+static void tunnel_over(ez_ws *ws)
+{
+    tunnel *t = ws->ctx;
+    ws->ctx = NULL;
+    if (t->watch)
+        ez_unwatch(t->watch);
+    close(t->fd);
+    if (t->prev)
+        t->prev->next = t->next;
+    else
+        tunnels = t->next;
+    if (t->next)
+        t->next->prev = t->prev;
+    free(t);
+}
+
+/* Waits for whatever can happen next. False when it can't, and t is gone. */
+static bool tunnel_wait(tunnel *t)
+{
+    int ev = (t->full ? EZ_IO_WRITE : 0) | (t->paused ? 0 : EZ_IO_READ);
+    if (ev == 0) { /* not even for a hang-up, as above */
+        if (t->watch)
+            ez_unwatch(t->watch);
+        t->watch = NULL;
+        return true;
+    }
+    if (t->watch ? ez_watch_events(t->watch, ev) == 0 : (t->watch = ez_watch_fd(t->fd, ev, tunnel_event, t)) != NULL)
+        return true;
+    ez_log(EZ_LOG_WARN, "proxy: can't watch a WebSocket's connection");
+    ez_worker_ws_end(t->ws);
+    return false;
+}
+
+static void tunnel_open(ez_ws *ws)
+{
+    (void)tunnel_wait(ws->ctx);
+}
+
+/* From the visitor, for the app. */
+static size_t tunnel_bytes(ez_ws *ws, const char *p, size_t n)
+{
+    tunnel *t = ws->ctx;
+    size_t at = 0;
+    while (at < n && !t->deaf) {
+        ssize_t k = send(t->fd, p + at, n - at, MSG_NOSIGNAL);
+        if (k >= 0) {
+            at += (size_t)k;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (at || !t->full)
+                t->deadline = ez_now_ms() + t->m->timeout;
+            t->full = true;
+            return tunnel_wait(t) ? at : n;
+        } else if (errno != EINTR) {
+            t->deaf = true; /* it has gone, which reading from it will tell */
+        }
+    }
+    t->deadline = 0;
+    return n;
+}
+
+static void tunnel_drained(ez_ws *ws)
+{
+    tunnel *t = ws->ctx;
+    if (!t->paused)
+        return;
+    t->paused = false;
+    (void)tunnel_wait(t);
+}
+
+static const ez_ws_raw through = { .open = tunnel_open, .bytes = tunnel_bytes, .drained = tunnel_drained, .over = tunnel_over };
+
+static void tunnel_event(ez_watch *watch, int events, void *ctx)
+{
+    (void)watch;
+    static char buf[READ_SIZE];
+    tunnel *t = ctx;
+    if (t->full && (events & (EZ_IO_WRITE | EZ_IO_ERROR))) {
+        t->full = false;
+        ez_worker_ws_more(t->ws);
+    }
+    for (int i = 0; i < READS && !t->paused && (events & (EZ_IO_READ | EZ_IO_ERROR)); i++) {
+        ssize_t n = recv(t->fd, buf, sizeof buf, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        if (n <= 0 || ez_ws_queue_raw(t->ws, buf, (size_t)n) != 0) {
+            ez_worker_ws_end(t->ws); /* what it said last still goes out */
+            return;
+        }
+        t->paused = t->ws->out.len - t->ws->out_off >= ENOUGH;
+    }
+    (void)tunnel_wait(t);
+}
+
+/* The app has switched to the WebSocket protocol. rest is what came right behind its headers. */
+static void start_tunnel(exchange *x, const char *rest, size_t n)
+{
+    const ez_response_parser *rp = &x->rp;
+    const ez_str *accept = NULL;
+    for (size_t i = 0; i < rp->nheaders; i++)
+        if (ez_str_ieq_cstr(rp->headers[i].name, "sec-websocket-accept"))
+            accept = &rp->headers[i].value;
+    if (!x->websocket) {
+        fail(x, 502, "it switched protocols without being asked");
+        return;
+    }
+    /* Only an app that understood the question can say this. Any other 101, such as one it fetched from
+     * somewhere else, would leave the visitor with an open line to an app that's still reading HTTP. */
+    if (!accept || !ez_str_eq_cstr(*accept, x->accept) || rp->minor != 1 || rp->has_length || rp->chunked ||
+        !ez_headers_list(rp->headers, rp->nheaders, "connection", (ez_str){ "upgrade", 7 }) ||
+        !ez_headers_list(rp->headers, rp->nheaders, "upgrade", (ez_str){ "websocket", 9 })) {
+        fail(x, 502, "it didn't agree to a WebSocket in the way it should");
+        return;
+    }
+    ez_res_status(x->res, 101);
+    x->res->as_is = x->res->upgrade = true;
+    if (!pass_headers(x))
+        return;
+    tunnel *t = calloc(1, sizeof *t);
+    ez_ws *ws = t ? calloc(1, sizeof *ws) : NULL;
+    if (ws) {
+        ws->raw = &through;
+        ws->ctx = t;
+    }
+    if (!ws || ez_worker_ws_attach(x->req, ws) != 0) {
+        free(t);
+        free(ws);
+        fail(x, 502, "no room for another WebSocket");
+        return;
+    }
+    if (!x->m->path)
+        ez_probe_quiet(x->fd);
+    *t = (tunnel){ .m = x->m, .ws = ws, .fd = x->fd, .next = tunnels };
+    if (t->next)
+        t->next->prev = t;
+    tunnels = t;
+    if (x->watch)
+        ez_unwatch(x->watch);
+    x->watch = NULL;
+    x->fd = -1; /* the tunnel's now */
+    x->deadline = 0;
+    x->over = true;
+    if (n && ez_ws_queue_raw(ws, rest, n) != 0)
+        ez_worker_ws_end(ws);
+    ez_defer *d = x->defer;
+    x->defer = NULL;
+    ez_defer_done(d, 0);
+}
+
+/* ---- The answer, if it's an ordinary one ---- */
+
+/* The app's status and headers are there. They go out once all that came along with them has been looked
+ * at (answer_begun()): if that's no good, the visitor can still be told so properly. */
+static bool start_answer(exchange *x)
+{
+    ez_response_parser *rp = &x->rp;
+    ez_res_status(x->res, rp->status);
+    x->res->as_is = true;
+    if (!pass_headers(x))
+        return false;
     /* (A 304 may say how long the body would have been, and has none.) */
     bool known = rp->has_length && (!rp->no_body || rp->head_request);
     x->out = ez_res_stream(x->req, x->res, known ? rp->length : -1, &to_visitor, x);
@@ -705,6 +881,10 @@ static void take(exchange *x, const char *p, size_t n)
             break;
         case EZ_RESPONSE_INTERIM: break;
         case EZ_RESPONSE_HEAD:
+            if (x->rp.status == 101) {
+                start_tunnel(x, p, n);
+                return;
+            }
             if (!start_answer(x))
                 return;
             break;
@@ -819,10 +999,23 @@ int ez_proxy_handle(ez_req *req, ez_res *res, void *ctx)
         return ez_res_error(res, 400);
     if (ez_str_eq_cstr(req->method_name, "TRACE")) /* shows a page's script what it shouldn't see */
         return ez_res_error(res, 405);
+    ez_proxy_mount *m = ctx;
+    char accept[EZ_WS_ACCEPT_LEN] = "";
+    const bool websocket = asks_for_websocket(req, accept);
+    /* Another site's page can open a WebSocket here, and there's no telling whether the app minds. It
+     * doesn't get to do so in the name of whoever is signed in here. */
+    ez_str origin;
+    if (websocket && m->user_header && ez_user(req) && ez_req_header(req, "Origin", &origin) &&
+        !ez_req_same_origin(req, origin)) {
+        ez_log(EZ_LOG_DEBUG, "proxy: refused a WebSocket from another site's page");
+        return ez_res_error(res, 403);
+    }
     exchange *x = calloc(1, sizeof *x);
     if (!x)
         return -1;
-    x->m = ctx;
+    x->m = m;
+    x->websocket = websocket;
+    memcpy(x->accept, accept, sizeof accept);
     x->req = req;
     x->res = res;
     x->fd = -1;
@@ -841,7 +1034,7 @@ int ez_proxy_handle(ez_req *req, ez_res *res, void *ctx)
     x->defer = ez_res_defer(req);
     if (!x->defer)
         return -1;
-    begin(x, true);
+    begin(x, !x->websocket);
     return 0;
 }
 
@@ -874,6 +1067,13 @@ void ez_proxy_tick(const ez_app *app, uint64_t now)
             fail(x, 504, x->connecting ? "it didn't take the connection in time"
                          : x->out      ? "it went quiet part way through its answer"
                                        : "it didn't answer in time");
+        }
+    }
+    for (tunnel *t = tunnels, *next; t; t = next) {
+        next = t->next;
+        if (t->deadline && now >= t->deadline) {
+            ez_log(EZ_LOG_WARN, "proxy: %s: it stopped reading from a WebSocket", t->m->path ? t->m->path : t->m->authority);
+            ez_worker_ws_end(t->ws);
         }
     }
 }

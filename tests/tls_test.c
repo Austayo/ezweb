@@ -11,6 +11,7 @@
 
 #include <ftw.h>
 #include <pwd.h>
+#include <sys/prctl.h>
 #include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -714,6 +715,148 @@ static void test_websocket(void)
     SSL_CTX_free(ctx);
 }
 
+/* ---- WebSockets that are an app's behind this one (see also proxy_test.c) ---- */
+
+static pid_t behind_pid = -1;
+
+enum { FLOOD = 12 << 20, SINK = 6 << 20 };
+
+static char letter(size_t i)
+{
+    return (char)('a' + i / 7 % 26);
+}
+
+/* Agrees to a WebSocket and, by its path, sends FLOOD bytes, takes SINK, or says everything back. */
+static void behind_serve(int fd)
+{
+    static char buf[65536];
+    client c = { .fd = fd };
+    while (!(c.len && memmem(c.buf, c.len, "\r\n\r\n", 4)))
+        if (client_fill(&c) <= 0)
+            return;
+    const bool https = memmem(c.buf, c.len, "X-Forwarded-Proto: https\r\n", 26) != NULL;
+    (void)client_send(&c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+    (void)client_send(&c, https ? "https|" : "http|");
+    if (strncmp(c.buf, "GET /behind/flood", 17) == 0) {
+        for (size_t at = 0; at < FLOOD; at += sizeof buf) {
+            for (size_t i = 0; i < sizeof buf; i++)
+                buf[i] = letter(at + i);
+            (void)send_all(fd, buf, sizeof buf);
+        }
+    } else if (strncmp(c.buf, "GET /behind/sink", 16) == 0) {
+        bool good = true;
+        sleep_ms(300);
+        for (size_t at = 0; at < SINK;) {
+            ssize_t n = recv(fd, buf, sizeof buf, 0);
+            if (n <= 0)
+                break;
+            for (size_t i = 0; i < (size_t)n; i++)
+                good = good && buf[i] == letter(at + i);
+            at += (size_t)n;
+        }
+        (void)client_send(&c, good ? "all there" : "garbled");
+    } else {
+        for (ssize_t n; (n = recv(fd, buf, sizeof buf, 0)) > 0;)
+            (void)send_all(fd, buf, (size_t)n);
+    }
+    free(c.buf);
+}
+
+static bool start_behind(void)
+{
+    unsigned short p = pick_port();
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(p) };
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(fd, 16) != 0)
+        return false;
+    behind_pid = fork();
+    if (behind_pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        for (;;) {
+            int c = accept(fd, NULL, NULL);
+            if (c >= 0)
+                behind_serve(c);
+            close(c);
+        }
+    }
+    close(fd);
+    char url[64];
+    snprintf(url, sizeof url, "http://127.0.0.1:%u", p);
+    setenv("TLS_BEHIND", url, 1);
+    return behind_pid > 0;
+}
+
+static void stop_behind(void)
+{
+    unsetenv("TLS_BEHIND");
+    if (behind_pid > 0) {
+        kill(behind_pid, SIGKILL);
+        waitpid(behind_pid, NULL, 0);
+    }
+}
+
+static bool open_behind(tconn *t, SSL_CTX *ctx, const char *path)
+{
+    char req[400];
+    snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", path);
+    resp r = { 0 };
+    bool ok = tls_open(t, ctx, NULL) && tls_send_str(t, req) && client_read(&t->c, &r, false) && r.status == 101;
+    resp_free(&r);
+    while (ok && t->c.len < 6)
+        ok = client_fill(&t->c) > 0;
+    return ok && memcmp(t->c.buf, "https|", 6) == 0;
+}
+
+/* After "https|" come n bytes, all of them right, and nothing else. */
+static bool got_letters(const client *c, size_t n)
+{
+    bool good = c->len == n + 6;
+    for (size_t i = 0; good && i < n; i++)
+        good = c->buf[i + 6] == letter(i);
+    return good;
+}
+
+static void test_websocket_behind(void)
+{
+    const copts kinds[] = { { 0 }, { .max_version = TLS1_2_VERSION } };
+    char *all = malloc(SINK);
+    for (size_t i = 0; i < SINK; i++)
+        all[i] = letter(i);
+    for (int v = 0; v < 2; v++) {
+        SSL_CTX *ctx = client_ctx(&kinds[v]);
+        tconn t;
+        ssize_t n;
+        CHECK(open_behind(&t, ctx, "/behind/echo"));
+        for (size_t at = 0; at < 2000000; at += 100000) {
+            CHECK(tls_send(&t, all + at, 100000));
+            while (t.c.len < at + 100006 && client_fill(&t.c) > 0) {
+            }
+        }
+        CHECK(got_letters(&t.c, 2000000));
+        tls_close(&t);
+
+        CHECK(open_behind(&t, ctx, "/behind/flood"));
+        sleep_ms(300); /* falls behind, and gets it all the same, with a proper end */
+        while ((n = client_fill(&t.c)) > 0) {
+        }
+        CHECK(n == 0 && got_letters(&t.c, FLOOD));
+        tls_close(&t);
+
+        CHECK(open_behind(&t, ctx, "/behind/sink")); /* where it's the app that falls behind */
+        CHECK(tls_send(&t, all, SINK));
+        while ((n = client_fill(&t.c)) > 0) {
+        }
+        CHECK(n == 0 && t.c.len == 15 && memcmp(t.c.buf, "https|all there", 15) == 0);
+        tls_close(&t);
+        SSL_CTX_free(ctx);
+    }
+    free(all);
+}
+
 static void test_not_tls(void)
 {
     /* Plain HTTP on the HTTPS port gets a readable answer, then the connection closes. */
@@ -1330,6 +1473,7 @@ int main(int argc, char **argv)
     }
 
     setenv("TLS_STATIC", P.www, 1);
+    CHECK(start_behind());
     const char *short_timeout[] = { "--header-timeout", "1500", NULL };
     if (start(P.ec, P.ec_key, "2", short_timeout)) {
         RUN(test_tls13);
@@ -1338,11 +1482,13 @@ int main(int argc, char **argv)
         RUN(test_bodies);
         RUN(test_streams);
         RUN(test_websocket);
+        RUN(test_websocket_behind);
         RUN(test_not_tls);
         CHECK(stopped());
     } else {
         CHECK(!"the server didn't start; see " LOG);
     }
+    stop_behind();
     unsetenv("TLS_STATIC");
 
     setenv("TLS_ORDER", "chacha", 1);

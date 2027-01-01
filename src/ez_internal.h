@@ -61,6 +61,7 @@ bool ez_is_field_value(const char *s, size_t len); /* no control characters exce
 
 /* ---- Logging (ez_log() and the levels are in ez.h) ---- */
 extern int ez_log_level;
+void ez_probe_quiet(int fd);
 extern char ez_log_who[16]; /* "master", "w0", "w1", ... */
 /* Copies s into out for a log line, replacing control characters, quotes and backslashes. */
 void ez_log_sanitize(char *out, size_t n, const char *s, size_t len);
@@ -472,9 +473,21 @@ struct ez_next {
 void ez_pipeline_run(ez_pipeline *p);
 
 /* ---- WebSockets: the protocol is in websocket.c, the connection side in worker.c ---- */
+
+/* For a WebSocket that's an app's behind this one (proxy.c): instead of messages it has bytes, which are
+ * passed on as they are. */
+typedef struct ez_ws_raw {
+    void (*open)(ez_ws *ws);    /* the 101 has gone */
+    size_t (*bytes)(ez_ws *ws, const char *p, size_t n); /* takes what it can: the rest waits for ez_worker_ws_more() */
+    void (*drained)(ez_ws *ws); /* all of ez_ws_queue_raw() has gone */
+    void (*over)(ez_ws *ws);    /* once, however it ended, and whether or not it ever opened */
+} ez_ws_raw;
+
 #define EZ_WS_MAX_TOPICS 8
 struct ez_ws {
     ez_ws_events ev;
+    const ez_ws_raw *raw; /* NULL for ezweb's own */
+    bool held;            /* raw: some of what was read hasn't been taken yet */
     void *ctx;
     void *conn; /* the worker's connection; NULL once it has gone */
     char client_ip[64];
@@ -515,6 +528,12 @@ enum { EZ_WS_MORE = 0, EZ_WS_MESSAGE, EZ_WS_STOP };
 int ez_ws_parse(ez_ws *ws, const uint8_t *p, size_t n, size_t *used);
 void ez_ws_message_done(ez_ws *ws);
 int ez_ws_ping(ez_ws *ws);
+int ez_ws_queue_raw(ez_ws *ws, const void *data, size_t len);
+/* What Sec-WebSocket-Accept has to say for this Sec-WebSocket-Key; -1 when that isn't one. */
+#define EZ_WS_ACCEPT_LEN 29
+int ez_ws_accept_for(ez_str key, char accept[EZ_WS_ACCEPT_LEN]);
+/* Whether one of the headers called name, which hold lists, has token in it. */
+bool ez_headers_list(const ez_header *hs, size_t n, const char *name, ez_str token);
 void ez_ws_link(ez_ws *ws);   /* onto the list ez_ws_each() and topics use */
 void ez_ws_unlink(ez_ws *ws);
 void ez_ws_free(ez_ws *ws);
@@ -523,6 +542,8 @@ bool ez_utf8_valid(const uint8_t *s, size_t n);
 int ez_worker_ws_attach(ez_req *req, ez_ws *ws);
 /* worker.c: ws has output; flush it from the event loop. */
 void ez_worker_ws_wake(ez_ws *ws);
+void ez_worker_ws_more(ez_ws *ws); /* raw: there's room for bytes again */
+void ez_worker_ws_end(ez_ws *ws);  /* raw: calls over(), sends what's still queued, and closes */
 
 /* Publishing between workers: a ring in shared memory and an eventfd per worker slot, made by the
  * master before it forks. */

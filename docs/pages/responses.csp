@@ -71,7 +71,7 @@ ez_res_header(res, "Cache-Control", "no-store");</code></pre>
   <li><strong>From elsewhere:</strong> pieces can be written from anywhere in the same worker, such as an <a href="/run-modes#callbacks"><code>ez_watch_fd()</code></a> callback. Each goes out straight away, which is what <code>text/event-stream</code> needs. Leave out <code>ready</code> then.</li>
   <li><strong><code>close()</code></strong> is called once for every stream, whichever way it ends, and says whether all of it was sent. Clean up there. The request, and memory from <code>ez_req_alloc()</code>, last until it returns.</li>
   <li><strong>When it goes wrong part way,</strong> the status has long been sent. <code>ez_stream_abort()</code> closes the connection so that the client can tell it didn't get everything.</li>
-  <li>A client that takes nothing for 30 seconds while there's something to send is cut off, and one that hangs up ends its stream at once. A stream with nothing to send can stay open for as long as you like.</li>
+  <li>A client that takes nothing for <code>--write-timeout</code> (30 seconds) while there's something to send is cut off, and one that hangs up ends its stream at once. A stream with nothing to send can stay open for as long as you like.</li>
   <li>When the server stops or restarts, streams get <code>--drain-timeout</code> to finish, then they're cut. Browsers reconnect an <code>EventSource</code> by themselves.</li>
 </ul>
 <p>A query's rows are all in memory, so read a big table a part at a time in <code>ready()</code> (<code>WHERE id &gt; $1 ORDER BY id LIMIT 1000</code>), with <code>NULL</code> for the request and <code>ez_rows_free()</code> after each part; otherwise they all count towards the request's memory.</p>

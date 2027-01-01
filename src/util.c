@@ -2,8 +2,11 @@
  * logging. Character classes are written out by hand so nothing depends on the C locale. */
 #include "ez_internal.h"
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -126,6 +129,18 @@ uint64_t ez_now_us(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+/* A connection may be quiet for hours (live updates, a WebSocket) and its other end still be there, or
+ * have lost its network without a word. Has the kernel ask now and then, and give up after 4 minutes. */
+void ez_probe_quiet(int fd)
+{
+    int on = 1, idle = 120, every = 30, times = 4;
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on) != 0)
+        return;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof every);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &times, sizeof times);
 }
 
 int ez_log_level = EZ_LOG_INFO;

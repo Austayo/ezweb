@@ -117,6 +117,8 @@ static void usage(FILE *f, const char *prog)
             "                              (default 1m)\n"
             "      --header-timeout MS     time allowed to send a request's headers (default 10000)\n"
             "      --keepalive-timeout MS  idle time before a keep-alive connection closes (default 5000)\n"
+            "      --write-timeout MS      time a client may take nothing of what's being sent to it\n"
+            "                              (default 30000)\n"
             "      --drain-timeout MS      time workers get to finish when stopping (default 10000)\n"
             "      --trust-proxy           behind a reverse proxy on this machine: take the client's\n"
             "                              address from X-Forwarded-For on loopback connections\n"
@@ -169,6 +171,7 @@ enum {
     OPT_MAX_BODY_BYTES,
     OPT_HEADER_TIMEOUT,
     OPT_KEEPALIVE_TIMEOUT,
+    OPT_WRITE_TIMEOUT,
     OPT_DRAIN_TIMEOUT,
     OPT_LOG_LEVEL,
     OPT_REQUEST_MEMORY,
@@ -194,6 +197,7 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
         { "max-body-bytes", required_argument, NULL, OPT_MAX_BODY_BYTES },
         { "header-timeout", required_argument, NULL, OPT_HEADER_TIMEOUT },
         { "keepalive-timeout", required_argument, NULL, OPT_KEEPALIVE_TIMEOUT },
+        { "write-timeout", required_argument, NULL, OPT_WRITE_TIMEOUT },
         { "drain-timeout", required_argument, NULL, OPT_DRAIN_TIMEOUT },
         { "log-level", required_argument, NULL, OPT_LOG_LEVEL },
         { "request-memory", required_argument, NULL, OPT_REQUEST_MEMORY },
@@ -258,6 +262,11 @@ static int parse_args(int argc, char **argv, ez_config *cfg)
             if (parse_number(optarg, 100, 600000, &v) != 0)
                 goto bad;
             cfg->keepalive_timeout_ms = (unsigned)v;
+            break;
+        case OPT_WRITE_TIMEOUT:
+            if (parse_number(optarg, 100, 600000, &v) != 0)
+                goto bad;
+            cfg->write_timeout_ms = (unsigned)v;
             break;
         case OPT_DRAIN_TIMEOUT:
             if (parse_number(optarg, 100, 600000, &v) != 0)
@@ -334,6 +343,7 @@ static int open_listener(const char *bind_addr, const char *port, const char *no
         }
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        ez_probe_quiet(fd); /* the connections it accepts inherit this */
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 1024) == 0)
             break;
         last_errno = errno;
