@@ -13,8 +13,8 @@ jobs:
   build:
     # docs/ and examples/demo/ are separate CMake projects that pull the framework in with
     # add_subdirectory(), so each gets its own configure, build and test.
-    name: ${{ matrix.dir == '.' && 'framework' || matrix.dir }} (${{ matrix.preset }})
-    runs-on: ubuntu-latest
+    name: ${{ matrix.dir == '.' && 'framework' || matrix.dir }} (${{ matrix.preset }}${{ matrix.arch == 'arm64' && ', arm64' || '' }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     container:
       image: debian:trixie
       # Docker puts every container under its own seccomp filter, which would leave the sandbox
@@ -26,9 +26,14 @@ jobs:
       matrix:
         dir: [., docs, examples/demo]
         preset: [debug, release]
+        arch: [x64, arm64]
         include:
           - dir: .
             preset: clang
+            arch: x64
+          - dir: .
+            preset: clang
+            arch: arm64
     env:
       DEBIAN_FRONTEND: noninteractive
     defaults:
@@ -36,15 +41,16 @@ jobs:
         working-directory: ${{ matrix.dir }}
     steps:
       # The optional packages are all installed so nothing is skipped: libsqlite3-dev for ez_sqlite
-      # and ez_sqlc, libsodium-dev for ez_password, libssl-dev for ez_tls, pkg-config and
-      # libllhttp-dev for the parser benchmark. The tests run as root here, with Docker's default
-      # capabilities, so the tls suite checks that --user works without CAP_DAC_READ_SEARCH.
+      # and ez_sqlc, libsodium-dev for ez_password, libssl-dev for ez_tls, postgresql for the pg_real
+      # test, pkg-config and libllhttp-dev for the parser benchmark. The tests run as root here, with
+      # Docker's default capabilities, so the tls suite checks that --user works without
+      # CAP_DAC_READ_SEARCH.
       - name: Install build tools
         working-directory: /
         run: |
           apt-get update
           apt-get install -y build-essential cmake ninja-build clang python3 \
-            libsqlite3-dev libsodium-dev libssl-dev pkg-config libllhttp-dev
+            libsqlite3-dev libsodium-dev libssl-dev postgresql pkg-config libllhttp-dev
 
       - uses: actions/checkout@v7
         with:
