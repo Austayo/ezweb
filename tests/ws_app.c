@@ -90,6 +90,21 @@ static void slow_message(ez_ws *ws, const char *data, size_t len, bool text)
 
 static const ez_ws_events slow_events = { .message = slow_message };
 
+/* /flood: more than the socket takes at once, a wait of 300 ms, and a little more (coroutine mode only). */
+static void flood_message(ez_ws *ws, const char *data, size_t len, bool text)
+{
+    size_t n = 8u << 20;
+    char *big = malloc(n);
+    if (!big)
+        return;
+    memset(big, 'x', n);
+    ez_ws_send(ws, big, n, true);
+    free(big);
+    slow_message(ws, data, len, text);
+}
+
+static const ez_ws_events flood_events = { .message = flood_message, .close = announce_close };
+
 static int ws_route(ez_req *req, ez_res *res, void *ctx)
 {
     return ez_ws_accept(req, res, ctx, NULL);
@@ -151,6 +166,7 @@ static int setup(ez_app *app)
         { "/echo", ws_route, &echo_events },       { "/proto", ws_route, &proto_events },
         { "/any", ws_route, &any_events },         { "/chat", ws_route, &chat_events },
         { "/monitor", ws_route, &monitor_events }, { "/slow", ws_route, &slow_events },
+        { "/flood", ws_route, &flood_events },
         { "/count", count_page, NULL },            { "/announce", announce_page, NULL },
         { "/fast", fast_page, NULL },              { "/hold", hold_page, NULL },
     };

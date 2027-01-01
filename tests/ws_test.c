@@ -407,6 +407,27 @@ static void test_waiting_callbacks(void)
     client_close(&quick);
 }
 
+static void test_gone_while_waiting(void)
+{
+    /* The client resets the connection while its callback waits, with output still queued: the callback
+     * finishes, and then it's closed. */
+    client c, monitor;
+    CHECK(ws_open(&monitor, "/monitor", NULL) == 101 && got_text(&monitor, "watching", false));
+    CHECK(ws_open(&c, "/flood", NULL) == 101);
+    CHECK(ws_text(&c, "go"));
+    sleep_ms(100);
+    struct linger now = { 1, 0 };
+    setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
+    client_close(&c);
+    CHECK(got_text(&monitor, "closed 1006", false));
+    /* And the worker it was on is still there, with the others' connections: the monitor hears the next. */
+    sleep_ms(400);
+    CHECK(ws_open(&c, "/flood", NULL) == 101);
+    client_close(&c);
+    CHECK(got_text(&monitor, "closed 1006", false));
+    client_close(&monitor);
+}
+
 static void test_shutdown_closes(void)
 {
     client c;
@@ -447,6 +468,7 @@ int main(int argc, char **argv)
     if (start("1", "coroutine")) {
         RUN(test_messages);
         RUN(test_waiting_callbacks);
+        RUN(test_gone_while_waiting);
         RUN(test_shutdown_closes);
     } else {
         CHECK(!"the coroutine-mode server didn't start");

@@ -780,6 +780,7 @@ static void pipeline_done(ez_pipeline *p)
 static void resume_task(worker *w, task *t);
 static void ws_flush(worker *w, conn *c);
 static void ws_read(worker *w, conn *c);
+static void ws_lost(worker *w, conn *c);
 static void ws_event_done(conn *c, int kind);
 static void ws_process(worker *w, conn *c);
 
@@ -1141,7 +1142,10 @@ static void conn_event(worker *w, conn *c, uint32_t events)
     if (c->state == C_CLOSED)
         return;
     if (events & EPOLLERR) {
-        conn_close(w, c);
+        if (c->state == C_WS)
+            ws_lost(w, c);
+        else
+            conn_close(w, c);
         return;
     }
     switch (c->state) {
@@ -1225,7 +1229,8 @@ static void ws_update(worker *w, conn *c)
         return;
     ez_ws *ws = c->ws;
     bool pending = ws->out_off < ws->out.len || c->stage_len > 0;
-    if (ws->close_sent && ws->read_done && !pending) {
+    /* (Not while a callback waits: its stack holds on to both. resume_task() comes back here after it.) */
+    if (ws->close_sent && ws->read_done && !pending && !ws->busy) {
         conn_close(w, c);
         return;
     }
@@ -1242,19 +1247,37 @@ static void ws_update(worker *w, conn *c)
         queue_again(w, c);
 }
 
+/* The client has gone. If a callback is waiting, the connection and the WebSocket stay until it has
+ * finished, as its stack holds on to them: until then nothing more is sent or read. */
+static void ws_lost(worker *w, conn *c)
+{
+    ez_ws *ws = c->ws;
+    if (!ws->busy) {
+        conn_close(w, c);
+        return;
+    }
+    if (!ws->close_sent && !ws->close_received)
+        ws->close_code = 1006;
+    ws->close_sent = ws->close_received = ws->read_done = true;
+    ez_buf_reset(&ws->out);
+    ws->out_off = 0;
+    c->stage_len = c->stage_off = 0;
+    unregister_conn(w, c);
+}
+
 static void ws_flush(worker *w, conn *c)
 {
     ez_ws *ws = c->ws;
     if (c->tls) {
         if (!stage_ready(c)) {
-            conn_close(w, c);
+            ws_lost(w, c);
             return;
         }
         for (;;) {
             if (c->stage_len) {
                 int r = stage_drain(w, c);
                 if (r < 0) {
-                    conn_close(w, c);
+                    ws_lost(w, c);
                     return;
                 }
                 if (r == 0)
@@ -1272,7 +1295,7 @@ static void ws_flush(worker *w, conn *c)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 break;
-            conn_close(w, c);
+            ws_lost(w, c);
             return;
         }
         ws->out_off += (size_t)n;
