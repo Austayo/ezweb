@@ -4,5 +4,6 @@
 *.ico binary
 *.woff2 binary
 
-# Raw HTTP requests: their CRLF line endings must survive
+# Raw HTTP requests and responses: their CRLF line endings must survive
 fuzz/corpus/** binary
+fuzz/corpus-response/** binary
