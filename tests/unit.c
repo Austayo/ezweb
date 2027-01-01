@@ -2,7 +2,9 @@
  * routing, static path checks and response building. */
 #include "ez_internal.h"
 #include "ez/crypto.h"
+#include "ez/security.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1255,6 +1257,40 @@ static void test_shared_lock(void)
     munmap(m, 4096);
 }
 
+/* Several processes at one limiter, as fast as they can go: no more than the burst gets through, however
+ * they fall over each other. */
+static void test_shared_rate(void)
+{
+    enum { PROCS = 4, BURST = 5 };
+    ez_app app;
+    memset(&app, 0, sizeof app);
+    ez_rate *rate = ez_rate_new(&app, 0.01, BURST);
+    _Atomic unsigned *passed = ez_shm_new(4096);
+    CHECK(rate && passed);
+    if (!rate || !passed)
+        return;
+    fflush(NULL);
+    pid_t pid[PROCS];
+    for (int i = 0; i < PROCS; i++) {
+        pid[i] = fork();
+        if (pid[i] == 0) {
+            for (int k = 0; k < 200000; k++)
+                if (ez_rate_take_key(rate, "someone", 7) == 0)
+                    atomic_fetch_add(passed, 1);
+            _exit(0);
+        }
+    }
+    for (int i = 0; i < PROCS; i++) {
+        int st = 0;
+        CHECK(pid[i] > 0 && waitpid(pid[i], &st, 0) == pid[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    if (*passed != BURST)
+        fprintf(stderr, "  %u got through a burst of %d\n", *passed, BURST);
+    CHECK(*passed == BURST);
+    munmap(passed, 4096);
+    ez_security_free(&app);
+}
+
 int main(void)
 {
     printf("scanning with %s\n", ez_scan_simd());
@@ -1281,6 +1317,7 @@ int main(void)
     RUN(test_coroutines);
     RUN(test_crypto);
     RUN(test_shared_lock);
+    RUN(test_shared_rate);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

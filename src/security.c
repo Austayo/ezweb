@@ -256,9 +256,16 @@ static uint32_t home_of(const sess_store *st, const uint8_t *id)
     return h & (st->nslots - 1);
 }
 
+/* How long since then. (Every caller reads its clock under the lock, so now is never the earlier; a
+ * time that isn't past yet is no time ago all the same, not half a million years.) */
+static uint64_t since(uint64_t now, uint64_t then)
+{
+    return now > then ? now - then : 0;
+}
+
 static bool expired(const struct ez_security *sec, const sess_slot *s, uint64_t now)
 {
-    return now - s->seen_ms >= sec->idle_ms || now - s->start_ms >= sec->life_ms ||
+    return since(now, s->seen_ms) >= sec->idle_ms || since(now, s->start_ms) >= sec->life_ms ||
            s->len > sec->store->data_size;
 }
 
@@ -364,8 +371,8 @@ static struct ez_sec_req *load(ez_req *req)
     char *buf = ez_arena_alloc(req->arena, sec->store->data_size + 1);
     if (!buf)
         return r;
-    uint64_t now = ez_now_ms();
     ez_shm_lock(&sec->store->lock);
+    uint64_t now = ez_now_ms();
     sess_slot *s = find_slot(sec, id, now);
     if (s) {
         s->seen_ms = now;
@@ -401,10 +408,10 @@ static int write_value(ez_req *req, const char *key, const char *value)
     if (!buf || (!r->active && ez_random(fresh_id, SID_LEN) != 0))
         return -1;
 
-    uint64_t now = ez_now_ms();
     bool fresh = false;
     int rc = 0;
     ez_shm_lock(&sec->store->lock);
+    uint64_t now = ez_now_ms();
     sess_slot *s = r->active ? find_slot(sec, r->sid, now) : NULL;
     if (!s && value) {
         /* None yet, or it expired since this request began: a new one, with a new id. */
@@ -533,8 +540,8 @@ int ez_session_renew(ez_req *req)
     uint8_t id[SID_LEN];
     if (!buf || ez_random(id, SID_LEN) != 0)
         return -1;
-    uint64_t now = ez_now_ms();
     ez_shm_lock(&sec->store->lock);
+    uint64_t now = ez_now_ms();
     sess_slot *old = r->active ? find_slot(sec, r->sid, now) : NULL;
     size_t n = 0;
     if (old) {
@@ -856,16 +863,17 @@ ez_rate *ez_rate_new(ez_app *app, double per_second, unsigned burst)
 
 static int64_t refilled(const ez_rate *r, const rate_entry *e, uint64_t now)
 {
-    double a = (double)e->allowance + (double)(now - e->last_us) * r->per_second;
+    double a = (double)e->allowance + (double)since(now, e->last_us) * r->per_second;
     return a >= (double)r->cap ? r->cap : (int64_t)a;
 }
 
-static unsigned take(ez_rate *r, uint64_t key, uint64_t now)
+static unsigned take(ez_rate *r, uint64_t key)
 {
     if (key == 0)
         key = 1;
     rate_entry *set = &r->e[(size_t)(key & (r->nsets - 1)) * RATE_WAYS];
     ez_shm_lock(&r->lock);
+    uint64_t now = ez_now_us();
     rate_entry *e = NULL, *victim = &set[0];
     int64_t most = -1;
     for (int i = 0; i < RATE_WAYS; i++) {
@@ -918,12 +926,12 @@ unsigned ez_rate_take(ez_rate *rate, ez_req *req)
     } else {
         buf[0] = 0;
     }
-    return take(rate, ez_siphash(rate->key_ip, buf, n), ez_now_us());
+    return take(rate, ez_siphash(rate->key_ip, buf, n));
 }
 
 unsigned ez_rate_take_key(ez_rate *rate, const void *key, size_t len)
 {
-    return take(rate, ez_siphash(rate->key_any, key, len), ez_now_us());
+    return take(rate, ez_siphash(rate->key_any, key, len));
 }
 
 int ez_res_too_many(ez_res *res, unsigned retry_after)
