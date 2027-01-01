@@ -1,4 +1,5 @@
-/* The Postgres driver: protocol version 3 over a Unix socket or TCP. See <ez/pg.h>.
+/* The Postgres driver: protocol version 3 over a Unix socket or TCP. See <ez/pg.h>. TLS comes from
+ * the ez_pg_tls add-on, through ez_pg_tls_ops.
  *
  * Connecting and logging in block (with connect_timeout). A statement goes as one batch of
  * extended-protocol messages (Parse, Bind, Describe, Execute, Sync) and its replies are read as
@@ -9,6 +10,7 @@
 #include "ez/pg.h"
 #include "ez/crypto.h"
 #include "ez/db_driver.h"
+#include "ez/sandbox.h"
 #include "pg_internal.h"
 
 #include <errno.h>
@@ -16,7 +18,6 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@
 #define MAX_SCRAM_ROUNDS 1000000u
 #define PROTOCOL_3_0     196608
 #define CANCEL_CODE      80877102
+#define TLS_CODE         80877103
 
 #define OID_BOOL   16
 #define OID_BYTEA  17
@@ -279,8 +281,8 @@ static const char *scram_attr(const char *msg, char name, size_t *len)
 }
 
 int ez_pg_scram_final(const char *password, const char *client_nonce, const char *client_first_bare,
-                      const char *server_first, char *final, size_t final_len, uint8_t server_sig[32], char *err,
-                      size_t errlen)
+                      const void *binding, size_t binding_len, const char *server_first, char *final,
+                      size_t final_len, uint8_t server_sig[32], char *err, size_t errlen)
 {
     size_t rlen, slen, ilen;
     const char *r = scram_attr(server_first, 'r', &rlen);
@@ -288,7 +290,7 @@ int ez_pg_scram_final(const char *password, const char *client_nonce, const char
     const char *i = scram_attr(server_first, 'i', &ilen);
     size_t cn = strlen(client_nonce);
     if (server_first[0] == 'm' || !r || !s || !i || rlen <= cn || strncmp(r, client_nonce, cn) != 0 ||
-        ilen == 0 || ilen > 9 || rlen > 512) {
+        ilen == 0 || ilen > 9 || rlen > 512 || binding_len > 96) {
         snprintf(err, errlen, "the server's SCRAM reply isn't valid");
         return -1;
     }
@@ -311,8 +313,9 @@ int ez_pg_scram_final(const char *password, const char *client_nonce, const char
     ez_hmac_sha256(salted, 32, "Client Key", 10, client_key);
     ez_sha256(client_key, 32, stored);
 
-    char without_proof[600];
-    snprintf(without_proof, sizeof without_proof, "c=biws,r=%.*s", (int)rlen, r);
+    char without_proof[700], binding64[EZ_BASE64_LEN(96)];
+    ez_base64_encode(binding, binding_len, binding64, false);
+    snprintf(without_proof, sizeof without_proof, "c=%s,r=%.*s", binding64, (int)rlen, r);
     size_t auth_len = strlen(client_first_bare) + strlen(server_first) + strlen(without_proof) + 3;
     char *auth = malloc(auth_len);
     if (!auth) {
@@ -352,6 +355,34 @@ static int set_field(char *dst, size_t cap, const char *v, size_t n, const char 
     return 0;
 }
 
+static int set_sslmode(ez_pg_params *p, const char *v, char *err, size_t errlen)
+{
+    static const char *const modes[] = { "disable", "allow", "prefer", "require", "verify-ca", "verify-full" };
+    for (int i = 0; i < 6; i++) {
+        if (strcmp(v, modes[i]) == 0) {
+            p->sslmode = (ez_pg_sslmode)(EZ_PG_SSL_DISABLE + i);
+            return 0;
+        }
+    }
+    snprintf(err, errlen, "sslmode=%s isn't a known mode", v);
+    return -1;
+}
+
+static int set_binding(ez_pg_params *p, const char *v, char *err, size_t errlen)
+{
+    if (strcmp(v, "prefer") == 0) {
+        p->channel_binding = EZ_PG_BINDING_PREFER;
+    } else if (strcmp(v, "disable") == 0) {
+        p->channel_binding = EZ_PG_BINDING_DISABLE;
+    } else if (strcmp(v, "require") == 0) {
+        p->channel_binding = EZ_PG_BINDING_REQUIRE;
+    } else {
+        snprintf(err, errlen, "channel_binding should be disable, prefer or require");
+        return -1;
+    }
+    return 0;
+}
+
 int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errlen)
 {
     memset(p, 0, sizeof *p);
@@ -369,6 +400,12 @@ int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errle
     }
     if ((env = getenv("PGPASSWORD")))
         snprintf(p->password, sizeof p->password, "%s", env);
+    if ((env = getenv("PGSSLMODE")) && *env && set_sslmode(p, env, err, errlen) != 0)
+        return -1;
+    if ((env = getenv("PGSSLROOTCERT")))
+        snprintf(p->sslrootcert, sizeof p->sslrootcert, "%s", env);
+    if ((env = getenv("PGCHANNELBINDING")) && *env && set_binding(p, env, err, errlen) != 0)
+        return -1;
     snprintf(p->application_name, sizeof p->application_name, "ezweb");
     p->connect_timeout = 10;
 
@@ -450,15 +487,11 @@ int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errle
             }
             p->connect_timeout = (int)t;
         } else if (strcmp(key, "sslmode") == 0) {
-            if (strcmp(value, "require") == 0 || strcmp(value, "verify-ca") == 0 ||
-                strcmp(value, "verify-full") == 0) {
-                snprintf(err, errlen, "sslmode=%s: ez_pg can't use TLS yet", value);
-                return -1;
-            }
-            if (strcmp(value, "disable") != 0 && strcmp(value, "allow") != 0 && strcmp(value, "prefer") != 0) {
-                snprintf(err, errlen, "sslmode=%s isn't a known mode", value);
-                return -1;
-            }
+            rc = set_sslmode(p, value, err, errlen);
+        } else if (strcmp(key, "sslrootcert") == 0) {
+            rc = set_field(p->sslrootcert, sizeof p->sslrootcert, value, n, key, err, errlen);
+        } else if (strcmp(key, "channel_binding") == 0) {
+            rc = set_binding(p, value, err, errlen);
         } else {
             snprintf(err, errlen, "unknown key \"%s\" in the connection string", key);
             return -1;
@@ -485,12 +518,16 @@ int ez_pg_parse_conninfo(const char *s, ez_pg_params *p, char *err, size_t errle
 
 typedef struct pg_conn {
     int fd;
+    void *tls; /* NULL: not encrypted */
+    int want;  /* what the last read or write that couldn't go on is waiting for */
     bool broken;
     bool busy;
     pbuf out, in;
     int32_t pid, key;
+    /* For cancelling, which takes another connection like this one. */
     struct sockaddr_storage addr;
     socklen_t addrlen;
+    ez_pg_params params; /* without the password */
     /* The running statement. */
     bool failed, too_big;
     bool commit; /* the statement is COMMIT */
@@ -500,6 +537,8 @@ typedef struct pg_conn {
     long long changes;
 } pg_conn;
 
+static const ez_pg_tls_ops *tls_ops; /* NULL until ez_pg_driver_with_tls() */
+
 static uint64_t now_ms(void)
 {
     struct timespec ts;
@@ -507,9 +546,10 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-/* Waits for fd until the deadline (0: no deadline). 1 when ready, 0 on timeout, -1 on error. A
- * request in coroutine mode waits alone: a server that says nothing holds nobody else up. */
-static int wait_for(int fd, short events, uint64_t deadline)
+/* Waits for fd (EZ_IO_READ, EZ_IO_WRITE) until the deadline (0: no deadline). 1 when ready, 0 on
+ * timeout, -1 on error. A request in coroutine mode waits alone: a server that says nothing holds
+ * nobody else up. */
+static int wait_for(int fd, int events, uint64_t deadline)
 {
     for (;;) {
         int left = -1;
@@ -519,18 +559,31 @@ static int wait_for(int fd, short events, uint64_t deadline)
                 return 0;
             left = (int)(deadline - now);
         }
-        int n = ez_wait_fd(fd, ((events & POLLIN) ? EZ_IO_READ : 0) | ((events & POLLOUT) ? EZ_IO_WRITE : 0), left);
+        int n = ez_wait_fd(fd, events, left);
         if (n < 0 && errno == EINTR)
             continue;
         return n < 0 ? -1 : n > 0;
     }
 }
 
+/* send() and recv(), through TLS when it's on. With errno EAGAIN, c->want says what to wait for. */
+static ssize_t conn_send(pg_conn *c, const void *p, size_t n)
+{
+    c->want = EZ_IO_WRITE;
+    return c->tls ? tls_ops->write(c->tls, p, n, &c->want) : send(c->fd, p, n, MSG_NOSIGNAL);
+}
+
+static ssize_t conn_recv(pg_conn *c, void *p, size_t n)
+{
+    c->want = EZ_IO_READ;
+    return c->tls ? tls_ops->read(c->tls, p, n, &c->want) : recv(c->fd, p, n, 0);
+}
+
 /* 0 when everything is sent, 1 when the rest has to wait, -1 on error. */
 static int flush_out(pg_conn *c)
 {
     while (c->out.off < c->out.len) {
-        ssize_t n = send(c->fd, c->out.p + c->out.off, c->out.len - c->out.off, MSG_NOSIGNAL);
+        ssize_t n = conn_send(c, c->out.p + c->out.off, c->out.len - c->out.off);
         if (n > 0) {
             c->out.off += (size_t)n;
         } else if (n < 0 && errno == EINTR) {
@@ -557,7 +610,7 @@ static ssize_t fill_in(pg_conn *c)
     if (!pb_reserve(b, 16384))
         return -1;
     for (;;) {
-        ssize_t n = recv(c->fd, b->p + b->len, b->cap - b->len, 0);
+        ssize_t n = conn_recv(c, b->p + b->len, b->cap - b->len);
         if (n > 0) {
             b->len += (size_t)n;
             return n;
@@ -603,7 +656,7 @@ static int send_all(pg_conn *c, uint64_t deadline, char *err, size_t errlen)
         int r = flush_out(c);
         if (r == 0)
             return 0;
-        if (r < 0 || wait_for(c->fd, POLLOUT, deadline) <= 0) {
+        if (r < 0 || wait_for(c->fd, c->want, deadline) <= 0) {
             snprintf(err, errlen, r < 0 ? "can't send to the server: %s" : "timed out sending to the server%s",
                      r < 0 ? strerror(errno) : "");
             return -1;
@@ -632,7 +685,7 @@ static int read_message(pg_conn *c, uint64_t deadline, char *type, rd *r, char *
             snprintf(err, errlen, "reading from the server failed: %s", strerror(errno));
             return -1;
         }
-        int w = wait_for(c->fd, POLLIN, deadline);
+        int w = wait_for(c->fd, c->want, deadline);
         if (w <= 0) {
             snprintf(err, errlen, w == 0 ? "timed out waiting for the server" : "waiting for the server failed");
             return -1;
@@ -678,7 +731,7 @@ static int connect_addr(const struct sockaddr *addr, socklen_t len, uint64_t dea
             close(fd);
             return -1;
         }
-        int w = wait_for(fd, POLLOUT, deadline);
+        int w = wait_for(fd, EZ_IO_WRITE, deadline);
         int soerr = 0;
         socklen_t sl = sizeof soerr;
         if (w <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr) {
@@ -728,6 +781,60 @@ static int connect_server(pg_conn *c, const ez_pg_params *p, uint64_t deadline, 
     return c->fd < 0 ? -1 : 0;
 }
 
+/* Asks the server for TLS and starts it, as sslmode says. Nothing else has been said yet. */
+static int start_tls(pg_conn *c, const ez_pg_params *p, uint64_t deadline, char *err, size_t errlen)
+{
+    if (!tls_ops || p->sslmode <= EZ_PG_SSL_DISABLE || c->addr.ss_family == AF_UNIX)
+        return 0;
+    size_t at = pb_begin(&c->out, 0);
+    pb_i32(&c->out, TLS_CODE);
+    pb_end(&c->out, at);
+    if (send_all(c, deadline, err, errlen) != 0)
+        return -1;
+    /* One byte, and no more: anything that came with it wasn't encrypted, and mustn't be taken for
+     * something that was. */
+    char answer = 0;
+    for (;;) {
+        ssize_t n = conn_recv(c, &answer, 1);
+        if (n > 0)
+            break;
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            snprintf(err, errlen, "the server closed the connection when asked for TLS");
+            return -1;
+        }
+        int w = wait_for(c->fd, c->want, deadline);
+        if (w <= 0) {
+            snprintf(err, errlen, w == 0 ? "timed out waiting for the server" : "waiting for the server failed");
+            return -1;
+        }
+    }
+    if (answer == 'N') {
+        if (p->sslmode < EZ_PG_SSL_REQUIRE)
+            return 0;
+        snprintf(err, errlen, "the server doesn't offer TLS, and sslmode asks for it");
+        return -1;
+    }
+    if (answer != 'S') { /* an error, perhaps: nobody has vouched for what it says */
+        snprintf(err, errlen, "the server didn't understand being asked for TLS");
+        return -1;
+    }
+    c->tls = tls_ops->open(c->fd, p, err, errlen);
+    if (!c->tls)
+        return -1;
+    for (;;) {
+        int r = tls_ops->handshake(c->tls, &c->want, err, errlen);
+        if (r != 0)
+            return r > 0 ? 0 : -1;
+        int w = wait_for(c->fd, c->want, deadline);
+        if (w <= 0) {
+            snprintf(err, errlen, w == 0 ? "timed out starting TLS" : "waiting for the server failed");
+            return -1;
+        }
+    }
+}
+
 static void send_password_message(pg_conn *c, const void *data, size_t len)
 {
     size_t at = pb_begin(&c->out, 'p');
@@ -756,7 +863,10 @@ static int log_in(pg_conn *c, const ez_pg_params *p, uint64_t deadline, char *er
 
     char nonce[EZ_BASE64_LEN(18)] = "", first_bare[64] = "";
     uint8_t server_sig[32];
-    bool scram_done = false, scram_started = false;
+    bool scram_done = false, scram_started = false, bound = false;
+    uint8_t binding[96]; /* SCRAM's channel binding: a header, and the certificate's hash */
+    size_t binding_len = 0;
+    const bool must_bind = p->channel_binding == EZ_PG_BINDING_REQUIRE;
     for (;;) {
         char type;
         rd r;
@@ -785,7 +895,15 @@ static int log_in(pg_conn *c, const ez_pg_params *p, uint64_t deadline, char *er
                 snprintf(err, errlen, "the server skipped proving it knows the password");
                 return -1;
             }
+            if (must_bind && !(bound && scram_done)) {
+                snprintf(err, errlen, "the server let us in without channel binding, and channel_binding=require");
+                return -1;
+            }
             continue;
+        }
+        if (must_bind && (code == 3 || code == 5)) { /* before the password goes anywhere */
+            snprintf(err, errlen, "the server wants the password without channel binding, and channel_binding=require");
+            return -1;
         }
         if ((code == 3 || code == 5 || code == 10) && !p->password[0]) {
             snprintf(err, errlen, "the server wants a password; give password= in the connection string");
@@ -817,16 +935,40 @@ static int log_in(pg_conn *c, const ez_pg_params *p, uint64_t deadline, char *er
             ez_pg_md5_hex(salted, 36, outer + 3);
             send_password_message(c, outer, 36);
         } else if (code == 10) { /* SASL: the mechanisms on offer */
-            bool scram = false;
+            bool scram = false, plus = false;
             for (;;) {
                 const char *mech = rd_str(&r);
                 if (!*mech || r.bad)
                     break;
                 scram = scram || strcmp(mech, "SCRAM-SHA-256") == 0;
+                plus = plus || strcmp(mech, "SCRAM-SHA-256-PLUS") == 0;
             }
-            if (!scram) {
+            /* With the certificate's hash in what both sides sign, someone in between who shows us
+             * a certificate of their own is found out, whether or not we checked it. */
+            uint8_t hash[64];
+            size_t hash_len = 0;
+            if (c->tls && p->channel_binding != EZ_PG_BINDING_DISABLE)
+                hash_len = tls_ops->binding(c->tls, hash);
+            bound = plus && hash_len > 0;
+            if (must_bind && !bound) {
+                snprintf(err, errlen, "%s, and channel_binding=require",
+                         !c->tls ? "the connection isn't encrypted"
+                         : plus  ? "the server's certificate can't be used for channel binding"
+                                 : "the server doesn't offer channel binding");
+                return -1;
+            }
+            if (!scram && !bound) {
                 snprintf(err, errlen, "the server doesn't offer SCRAM-SHA-256");
                 return -1;
+            }
+            /* "y": we could have, but the server didn't offer. One that did, and never heard of it,
+             * knows by that that its offer was taken out on the way. */
+            const char *header = bound ? "p=tls-server-end-point,," : hash_len > 0 ? "y,," : "n,,";
+            binding_len = strlen(header);
+            memcpy(binding, header, binding_len);
+            if (bound) {
+                memcpy(binding + binding_len, hash, hash_len);
+                binding_len += hash_len;
             }
             uint8_t raw[18];
             if (ez_random(raw, sizeof raw) != 0) {
@@ -835,10 +977,10 @@ static int log_in(pg_conn *c, const ez_pg_params *p, uint64_t deadline, char *er
             }
             ez_base64_encode(raw, sizeof raw, nonce, false);
             snprintf(first_bare, sizeof first_bare, "n=,r=%s", nonce);
-            char first[80];
-            int n = snprintf(first, sizeof first, "n,,%s", first_bare);
+            char first[128];
+            int n = snprintf(first, sizeof first, "%s%s", header, first_bare);
             size_t m = pb_begin(&c->out, 'p');
-            pb_str(&c->out, "SCRAM-SHA-256");
+            pb_str(&c->out, bound ? "SCRAM-SHA-256-PLUS" : "SCRAM-SHA-256");
             pb_i32(&c->out, n);
             pb_bytes(&c->out, first, (size_t)n);
             pb_end(&c->out, m);
@@ -852,9 +994,9 @@ static int log_in(pg_conn *c, const ez_pg_params *p, uint64_t deadline, char *er
             }
             memcpy(server_first, r.p + r.off, n);
             server_first[n] = '\0';
-            char final[700];
-            int rc = ez_pg_scram_final(p->password, nonce, first_bare, server_first, final, sizeof final,
-                                       server_sig, err, errlen);
+            char final[800];
+            int rc = ez_pg_scram_final(p->password, nonce, first_bare, binding, binding_len, server_first, final,
+                                       sizeof final, server_sig, err, errlen);
             free(server_first);
             if (rc != 0)
                 return -1;
@@ -885,11 +1027,14 @@ static void pg_close(void *conn)
     if (!c)
         return;
     if (c->fd >= 0) {
-        if (!c->broken && !c->busy) {
+        const bool say = !c->broken && !c->busy;
+        if (say) {
             static const uint8_t terminate[5] = { 'X', 0, 0, 0, 4 };
-            ssize_t n = send(c->fd, terminate, sizeof terminate, MSG_NOSIGNAL | MSG_DONTWAIT);
+            ssize_t n = conn_send(c, terminate, sizeof terminate);
             (void)n;
         }
+        if (c->tls)
+            tls_ops->close(c->tls, say);
         close(c->fd);
     }
     pb_free(&c->out);
@@ -898,11 +1043,38 @@ static void pg_close(void *conn)
     free(c);
 }
 
-static void *pg_open(const char *conninfo, char *err, size_t errlen)
+/* The conninfo for a connection that can have TLS, with what sslmode is when it isn't given. */
+static int parse_for_tls(const char *conninfo, ez_pg_params *p, char *err, size_t errlen)
+{
+    if (ez_pg_parse_conninfo(conninfo, p, err, errlen) != 0)
+        return -1;
+    if (p->sslmode == EZ_PG_SSL_UNSET)
+        p->sslmode = EZ_PG_SSL_VERIFY_FULL;
+    if (p->sslmode == EZ_PG_SSL_VERIFY_CA && !p->sslrootcert[0]) {
+        snprintf(err, errlen, "sslmode=verify-ca needs sslrootcert=, the file with the CA's certificate");
+        return -1;
+    }
+    if (strcmp(p->sslrootcert, "system") == 0 && p->sslmode != EZ_PG_SSL_VERIFY_FULL) {
+        /* Anyone can have a certificate from a public CA: it has to be for the right name. */
+        snprintf(err, errlen, "sslrootcert=system needs sslmode=verify-full");
+        return -1;
+    }
+    return 0;
+}
+
+static void *open_conn(const char *conninfo, bool tls, char *err, size_t errlen)
 {
     ez_pg_params p;
-    if (ez_pg_parse_conninfo(conninfo, &p, err, errlen) != 0)
+    if ((tls ? parse_for_tls(conninfo, &p, err, errlen) : ez_pg_parse_conninfo(conninfo, &p, err, errlen)) != 0)
         return NULL;
+    if (!tls) {
+        if (p.sslmode >= EZ_PG_SSL_REQUIRE || (p.sslmode == EZ_PG_SSL_UNSET && p.sslrootcert[0]) ||
+            p.channel_binding == EZ_PG_BINDING_REQUIRE) {
+            snprintf(err, errlen, "the connection string asks for TLS: link ez_pg_tls and use ez_pg_tls_driver()");
+            return NULL;
+        }
+        p.sslmode = EZ_PG_SSL_DISABLE;
+    }
     pg_conn *c = calloc(1, sizeof *c);
     if (!c) {
         snprintf(err, errlen, "out of memory");
@@ -910,14 +1082,42 @@ static void *pg_open(const char *conninfo, char *err, size_t errlen)
     }
     c->fd = -1;
     uint64_t deadline = now_ms() + (uint64_t)p.connect_timeout * 1000;
-    if (connect_server(c, &p, deadline, err, errlen) != 0 || log_in(c, &p, deadline, err, errlen) != 0) {
+    if (connect_server(c, &p, deadline, err, errlen) != 0 || start_tls(c, &p, deadline, err, errlen) != 0 ||
+        log_in(c, &p, deadline, err, errlen) != 0) {
         c->broken = true;
         pg_close(c);
         memset(&p, 0, sizeof p);
         return NULL;
     }
-    memset(&p, 0, sizeof p); /* the password */
+    memset(p.password, 0, sizeof p.password);
+    c->params = p;
     return c;
+}
+
+static void *pg_open(const char *conninfo, char *err, size_t errlen)
+{
+    return open_conn(conninfo, false, err, errlen);
+}
+
+static void *pg_open_tls(const char *conninfo, char *err, size_t errlen)
+{
+    return open_conn(conninfo, true, err, errlen);
+}
+
+/* Workers read the CA's certificate as they connect. */
+static int pg_sandbox_tls(ez_app *app, const char *conninfo)
+{
+    ez_pg_params p;
+    char err[256];
+    int rc = 0;
+    if (parse_for_tls(conninfo, &p, err, sizeof err) != 0) {
+        ez_log(EZ_LOG_ERROR, "postgres: %s", err);
+        rc = -1;
+    } else if (p.sslrootcert[0] && strcmp(p.sslrootcert, "system") != 0) {
+        rc = ez_sandbox_allow(app, p.sslrootcert, EZ_SANDBOX_READ);
+    }
+    memset(&p, 0, sizeof p);
+    return rc;
 }
 
 /* ---- Statements ---- */
@@ -1281,7 +1481,7 @@ static int pg_fd(void *conn)
 static int pg_events(void *conn)
 {
     pg_conn *c = conn;
-    return EZ_IO_READ | (c->out.off < c->out.len ? EZ_IO_WRITE : 0);
+    return EZ_IO_READ | c->want;
 }
 
 static bool pg_broken(void *conn)
@@ -1290,35 +1490,36 @@ static bool pg_broken(void *conn)
 }
 
 /* Asks the server to stop the running statement: a separate connection carrying the key the server
- * gave us at login. */
+ * gave us at login, encrypted if this one is. */
 static void pg_cancel(void *conn)
 {
     pg_conn *c = conn;
     if (!c->addrlen || (!c->pid && !c->key))
         return;
     char err[128];
-    int fd = connect_addr((struct sockaddr *)&c->addr, c->addrlen, now_ms() + 1000, err, sizeof err);
-    if (fd < 0)
+    const uint64_t deadline = now_ms() + 2000;
+    pg_conn k = { .addr = c->addr, .addrlen = c->addrlen };
+    k.fd = connect_addr((struct sockaddr *)&c->addr, c->addrlen, deadline, err, sizeof err);
+    if (k.fd < 0)
         return;
-    uint8_t msg[16];
-    uint32_t v[4] = { 16, CANCEL_CODE, (uint32_t)c->pid, (uint32_t)c->key };
-    for (int i = 0; i < 4; i++) {
-        msg[4 * i] = (uint8_t)(v[i] >> 24);
-        msg[4 * i + 1] = (uint8_t)(v[i] >> 16);
-        msg[4 * i + 2] = (uint8_t)(v[i] >> 8);
-        msg[4 * i + 3] = (uint8_t)v[i];
-    }
-    if (wait_for(fd, POLLOUT, now_ms() + 1000) > 0) {
-        ssize_t n = send(fd, msg, sizeof msg, MSG_NOSIGNAL);
-        (void)n;
-        /* The server closes the connection once it has read the request. */
-        char tmp;
-        if (wait_for(fd, POLLIN, now_ms() + 1000) > 0) {
-            n = recv(fd, &tmp, 1, 0);
-            (void)n;
+    if (!c->tls || (start_tls(&k, &c->params, deadline, err, sizeof err) == 0 && k.tls)) {
+        size_t at = pb_begin(&k.out, 0);
+        pb_i32(&k.out, CANCEL_CODE);
+        pb_i32(&k.out, c->pid);
+        pb_i32(&k.out, c->key);
+        pb_end(&k.out, at);
+        if (send_all(&k, deadline, err, sizeof err) == 0) {
+            /* The server closes the connection once it has read the request. */
+            char type;
+            rd r;
+            (void)read_message(&k, deadline, &type, &r, err, sizeof err);
         }
     }
-    close(fd);
+    if (k.tls)
+        tls_ops->close(k.tls, false);
+    close(k.fd);
+    pb_free(&k.out);
+    pb_free(&k.in);
 }
 
 /* Runs SQL with several statements, for migrations: the simple protocol, blocking. */
@@ -1368,20 +1569,23 @@ static int pg_script(void *conn, const char *sql, char *err, size_t errlen)
     }
 }
 
-static const ez_db_driver pg_driver = {
-    .name = "postgres",
-    .open = pg_open,
-    .close = pg_close,
-    .start = pg_start,
-    .step = pg_step,
-    .fd = pg_fd,
-    .events = pg_events,
-    .cancel = pg_cancel,
-    .broken = pg_broken,
-    .script = pg_script,
-};
+#define PG_DRIVER(open_fn, sandbox_fn)                                                             \
+    {                                                                                              \
+        .name = "postgres", .open = (open_fn), .close = pg_close, .start = pg_start,               \
+        .step = pg_step, .fd = pg_fd, .events = pg_events, .cancel = pg_cancel,                    \
+        .broken = pg_broken, .script = pg_script, .sandbox = (sandbox_fn)                          \
+    }
+
+static const ez_db_driver pg_driver = PG_DRIVER(pg_open, NULL);
+static const ez_db_driver pg_driver_tls = PG_DRIVER(pg_open_tls, pg_sandbox_tls);
 
 const ez_db_driver *ez_pg_driver(void)
 {
     return &pg_driver;
+}
+
+const ez_db_driver *ez_pg_driver_with_tls(const ez_pg_tls_ops *ops)
+{
+    tls_ops = ops;
+    return &pg_driver_tls;
 }

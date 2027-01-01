@@ -116,13 +116,37 @@ db = ez_db_add(app, ez_pg_driver(), "dbname=shop user=shop", 8);</code></pre>
     <tr><td><code>password</code></td><td><code>$PGPASSWORD</code></td><td>Needed for password, md5 and scram-sha-256 logins</td></tr>
     <tr><td><code>connect_timeout</code></td><td>10</td><td>Seconds</td></tr>
     <tr><td><code>application_name</code></td><td><code>ezweb</code></td><td>Shown in <code>pg_stat_activity</code></td></tr>
-    <tr><td><code>sslmode</code></td><td></td><td>The driver doesn't encrypt its connection to the database yet, so <code>disable</code>, <code>allow</code> and <code>prefer</code> all connect without it, and <code>require</code> and <code>verify-*</code> are refused rather than quietly connecting without it.</td></tr>
+    <tr><td><code>sslmode</code></td><td><code>$PGSSLMODE</code></td><td>This driver doesn't encrypt, so <code>disable</code>, <code>allow</code> and <code>prefer</code> all connect without, and it refuses <code>require</code> and <code>verify-*</code> rather than quietly doing the same. For those, see <a href="#postgres-tls">below</a>.</td></tr>
   </tbody>
 </table>
 <ul>
   <li>Logins: trust, peer (over the Unix socket), password, md5 and scram-sha-256. With SCRAM the server has to prove it knows the password too, so a server pretending to be yours is caught.</li>
   <li>Integers go as <code>int8</code>, floats as <code>float8</code>, blobs as <code>bytea</code>, and text and booleans as "unknown", so Postgres reads them as whatever the statement needs. Results come back as text and are converted: integers, floats and booleans become numbers, <code>bytea</code> becomes a blob, and everything else (numeric, dates, json, uuid) stays text.</li>
   <li><code>ez_rows_last_id()</code> is always 0: use <code>RETURNING id</code>.</li>
+</ul>
+
+<h3 id="postgres-tls">Over TLS</h3>
+<p>For a database on another machine, link <code>ez_pg_tls</code> and use its driver instead. It's built when OpenSSL's headers are installed (<code>libssl-dev</code>).</p>
+<pre><code><span class="k">#include</span> &lt;ez/pg_tls.h&gt;
+db = ez_db_add(app, ez_pg_tls_driver(), "host=db.example.com dbname=shop user=shop", 8);</code></pre>
+<p>That encrypts the connection and checks that the server's certificate comes from a CA this machine trusts and is for <code>db.example.com</code>. To ask for something else, give <code>sslmode</code>, as for libpq:</p>
+<table>
+  <thead><tr><th>sslmode</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>verify-full</code></td><td>Encrypt, and check the certificate and the name in it. <strong>The default</strong>, where libpq's is <code>prefer</code>.</td></tr>
+    <tr><td><code>verify-ca</code></td><td>Check the certificate, for whatever name. Needs <code>sslrootcert</code>, with a CA of your own.</td></tr>
+    <tr><td><code>require</code></td><td>Encrypt, without checking the certificate. With <code>sslrootcert</code> it's the same as <code>verify-ca</code>, as in libpq.</td></tr>
+    <tr><td><code>prefer</code>, <code>allow</code></td><td>Encrypt if the server offers to, and carry on without if it doesn't.</td></tr>
+    <tr><td><code>disable</code></td><td>Don't encrypt.</td></tr>
+  </tbody>
+</table>
+<p>If a provider's connection string says <code>sslmode=require</code>, try without it first: if their certificate is from a public CA the default works, and checks more.</p>
+<ul>
+  <li><strong><code>sslrootcert</code></strong> is a file with the certificates of the CAs to trust, in PEM: many hosted databases have one to download. Without it, or as <code>system</code>, <code>verify-full</code> trusts the CAs this machine does. When the <a href="/sandbox">sandbox</a> is on, the file is allowed automatically.</li>
+  <li><strong><code>channel_binding</code></strong> is <code>prefer</code> (the default), <code>require</code> or <code>disable</code>. With a scram-sha-256 login it ties the password to the server's certificate, so that someone in between with another certificate is found out even with <code>sslmode=require</code>. <code>require</code> refuses every login that isn't tied like that.</li>
+  <li><code>$PGSSLMODE</code>, <code>$PGSSLROOTCERT</code> and <code>$PGCHANNELBINDING</code> count where the connection string says nothing.</li>
+  <li>A connection through a Unix socket is never encrypted: it doesn't leave the machine.</li>
+  <li>TLS 1.2 and 1.3 only. Cancelling a query is encrypted as well. Client certificates (<code>sslcert</code>, <code>sslkey</code>) aren't supported.</li>
 </ul>
 
 <h2 id="drivers">Writing a driver</h2>

@@ -1,10 +1,14 @@
 /* A test app for the Postgres driver, run against pg_fake by pg_test.c and against a real server by
- * pg_real_test.c.
+ * pg_real_test.c and pg_tls_test.c.
  *
- * Environment: PG_CONNINFO, PG_MODE=coroutine for coroutine mode, and PG_REAL=1 for real SQL instead
- * of pg_fake's commands. */
+ * Environment: PG_CONNINFO, PG_MODE=coroutine for coroutine mode, PG_REAL=1 for real SQL instead of
+ * pg_fake's commands, and PG_TLS=1 for the driver with TLS, in a sandbox. */
 #include <ez/db.h>
 #include <ez/pg.h>
+#include <ez/sandbox.h>
+#ifdef EZ_TEST_PG_TLS
+#include <ez/pg_tls.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,7 +129,15 @@ static int setup(ez_app *app)
     real = getenv("PG_REAL") != NULL;
     if (ez_set_run_mode(app, coro ? EZ_RUN_COROUTINE : EZ_RUN_INLINE, 0) != 0)
         return -1;
-    db = ez_db_add(app, ez_pg_driver(), conninfo, 2);
+    const ez_db_driver *drv = ez_pg_driver();
+    if (getenv("PG_TLS")) {
+#ifdef EZ_TEST_PG_TLS
+        drv = ez_pg_tls_driver();
+#endif
+        if (ez_sandbox(app) != 0)
+            return -1;
+    }
+    db = ez_db_add(app, drv, conninfo, 2);
     if (!db)
         return -1;
     if (ez_route(app, EZ_GET, "/fast", fast_page, NULL) != 0 ||

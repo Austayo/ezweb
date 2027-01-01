@@ -27,7 +27,7 @@
 <p>Landlock (Linux 5.13 and later) limits files to what you allow, plus what the C library needs: reading <code>/etc</code>, <code>/usr</code>, <code>/lib</code>, <code>/proc/self</code> and <code>/sys/devices/system/cpu</code>, and <code>/dev/null</code>, <code>/dev/zero</code>, <code>/dev/random</code> and <code>/dev/urandom</code>. Nothing may be executed.</p>
 <ul>
   <li><code>ez_sandbox_allow(app, path, access)</code> lets workers use a folder and everything under it, or a single file. <code>EZ_SANDBOX_READ</code> reads files and lists folders; <code>EZ_SANDBOX_WRITE</code> also creates, writes, truncates, renames and deletes. Up to 32 paths. Relative paths are taken from the current directory when it's called, and a path that doesn't exist fails at startup, not later.</li>
-  <li>Static file mounts are readable automatically, and database add-ons allow their own files: for SQLite, the database's folder (read-only for <code>mode=ro</code>).</li>
+  <li>Static file mounts are readable automatically, and database add-ons allow their own files: for SQLite, the database's folder (read-only for <code>mode=ro</code>); for Postgres over TLS, the file in <code>sslrootcert</code>.</li>
   <li>Files opened in <code>setup</code>, before the workers start, stay usable.</li>
   <li>On Linux 6.12 and later, workers also can't send signals to processes outside their own, or connect to abstract Unix sockets that other programs listen on.</li>
 </ul>
