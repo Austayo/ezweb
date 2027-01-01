@@ -213,6 +213,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   add_test(NAME async COMMAND ez_async_test $<TARGET_FILE:ez_async_app>)
   set_tests_properties(async PROPERTIES TIMEOUT 120)
 
+  # Responses in pieces: framing, clients that stall or vanish, producers that fail, stopping.
+  add_executable(ez_stream_app tests/stream_app.c)
+  target_link_libraries(ez_stream_app PRIVATE ez ez_flags)
+  add_executable(ez_stream_test tests/stream_test.c)
+  target_link_libraries(ez_stream_test PRIVATE ez_flags)
+  add_test(NAME stream COMMAND ez_stream_test $<TARGET_FILE:ez_stream_app>)
+  set_tests_properties(stream PROPERTIES TIMEOUT 120)
+
   # The database layer, with SQLite: in one process, then through a server in every run mode.
   if(TARGET ez_sqlite)
     add_executable(ez_db_unit tests/db_unit.c)

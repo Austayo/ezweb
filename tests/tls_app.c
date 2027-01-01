@@ -51,6 +51,47 @@ static void ws_message(ez_ws *ws, const char *data, size_t len, bool text)
     ez_ws_send(ws, data, len, text);
 }
 
+/* /stream?n=...: n bytes in pieces, with their number in Content-Length when known=1; cut=1 gives up
+ * at the end. */
+typedef struct gen {
+    long n, at;
+    bool cut;
+} gen;
+
+static void generate(ez_stream *out, void *ctx)
+{
+    gen *g = ctx;
+    char piece[7001];
+    for (;;) {
+        size_t k = g->n - g->at < (long)sizeof piece ? (size_t)(g->n - g->at) : sizeof piece;
+        if (k == 0) {
+            if (g->cut)
+                ez_stream_abort(out);
+            else
+                ez_stream_end(out);
+            return;
+        }
+        for (size_t i = 0; i < k; i++)
+            piece[i] = (char)('a' + (g->at + (long)i) / 7 % 26);
+        int rc = ez_stream_write(out, piece, k);
+        g->at += rc >= 0 ? (long)k : 0;
+        if (rc != 0)
+            return;
+    }
+}
+
+static int stream_page(ez_req *req, ez_res *res, void *ctx)
+{
+    static const ez_stream_events ev = { .ready = generate };
+    (void)ctx;
+    gen *g = ez_req_alloc(req, sizeof *g);
+    ez_str n;
+    if (!g || !ez_req_query(req, "n", &n))
+        return -1;
+    *g = (gen){ .n = atol(ez_req_strdup(req, n)), .cut = ez_req_query(req, "cut", &n) };
+    return ez_res_stream(req, res, ez_req_query(req, "known", &n) ? g->n : -1, &ev, g) ? 0 : -1;
+}
+
 static const ez_ws_events ws_events = { .message = ws_message, .any_origin = true };
 
 static int ws_route(ez_req *req, ez_res *res, void *ctx)
@@ -79,6 +120,7 @@ static int setup(ez_app *app)
         ez_route(app, EZ_POST, "/echo", echo_page, NULL) != 0 ||
         ez_route(app, EZ_GET, "/cookie", cookie_page, NULL) != 0 ||
         ez_route(app, EZ_GET, "/hold", hold_page, NULL) != 0 ||
+        ez_route(app, EZ_GET, "/stream", stream_page, NULL) != 0 ||
         ez_route(app, EZ_GET, "/ws", ws_route, (void *)&ws_events) != 0)
         return -1;
     if (dir && ez_static(app, "/files", dir) != 0)

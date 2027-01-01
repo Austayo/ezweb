@@ -246,6 +246,54 @@ static inline bool client_read(client *c, resp *r, bool head_request)
     return true;
 }
 
+/* Reads one response with a chunked body, put back together in r->body. False when it isn't chunked, or
+ * ends before its last chunk: r->body then has what came. */
+static inline bool client_read_chunked(client *c, resp *r)
+{
+    memset(r, 0, sizeof *r);
+    r->status = -1;
+    char *e;
+    while (!(e = c->len ? memmem(c->buf, c->len, "\r\n\r\n", 4) : NULL))
+        if (client_fill(c) <= 0)
+            return false;
+    size_t at = (size_t)(e - c->buf) + 4, cap = 0;
+    r->head = strndup(c->buf, at);
+    if (!r->head || sscanf(r->head, "HTTP/1.%*d %d", &r->status) != 1 || !hdr(r, "Transfer-Encoding"))
+        return false;
+    for (;;) {
+        char *eol;
+        while (!(eol = c->len > at ? memmem(c->buf + at, c->len - at, "\r\n", 2) : NULL))
+            if (client_fill(c) <= 0)
+                return false;
+        char *end;
+        size_t size = strtoul(c->buf + at, &end, 16);
+        if (end != eol || end == c->buf + at)
+            return false;
+        at = (size_t)(eol - c->buf) + 2;
+        while (c->len < at + size + 2)
+            if (client_fill(c) <= 0)
+                return false;
+        if (r->body_len + size + 1 > cap) {
+            cap = (r->body_len + size + 1) * 2;
+            char *nb = realloc(r->body, cap);
+            if (!nb)
+                return false;
+            r->body = nb;
+        }
+        if (memcmp(c->buf + at + size, "\r\n", 2) != 0)
+            return false;
+        memcpy(r->body + r->body_len, c->buf + at, size);
+        r->body_len += size;
+        r->body[r->body_len] = '\0';
+        at += size + 2;
+        if (size == 0) {
+            memmove(c->buf, c->buf + at, c->len - at);
+            c->len -= at;
+            return true;
+        }
+    }
+}
+
 /* Waits for the server to close the connection, throwing away anything it sends first. Returns the
  * milliseconds waited, or -1 if it was still open after limit_ms. */
 static inline long wait_closed(client *c, unsigned limit_ms)

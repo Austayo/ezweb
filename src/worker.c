@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <netinet/tcp.h>
@@ -34,10 +35,12 @@
 #define WS_CLOSE_WAIT_MS 5000  /* how long to wait for the client's half of a closing handshake */
 #define TLS_STAGE       16384  /* one TLS record's worth of response, copied in to be encrypted */
 #define AGAIN_PASSES    64     /* connections with decrypted input waiting, read per pass */
+#define NO_DEADLINE     UINT64_MAX
+#define STREAM_ENOUGH   (64 * 1024) /* queued for a stream: ez_stream_write() says to wait */
 
 /* C_HANDSHAKE: TLS is being set up. C_HANDLING: a handler is waiting (coroutine mode) or has
- * deferred its response. */
-enum conn_state { C_HANDSHAKE, C_READING, C_HANDLING, C_WRITING, C_LINGER, C_WS, C_CLOSED };
+ * deferred its response. C_STREAM: sending a response in pieces, or waiting for the next one. */
+enum conn_state { C_HANDSHAKE, C_READING, C_HANDLING, C_WRITING, C_STREAM, C_LINGER, C_WS, C_CLOSED };
 
 /* What an epoll event belongs to. Every structure used as an epoll tag starts with its kind. */
 enum src_kind { SRC_LISTEN = 1, SRC_REDIRECT, SRC_SIGNAL, SRC_CONN, SRC_WAITER, SRC_WATCH, SRC_PUBSUB };
@@ -46,6 +49,25 @@ enum src_kind { SRC_LISTEN = 1, SRC_REDIRECT, SRC_SIGNAL, SRC_CONN, SRC_WAITER, 
 enum { WS_EV_OPEN = 1, WS_EV_MESSAGE };
 
 struct conn;
+
+/* A response sent in pieces (ez_res_stream). What's queued is in the connection's body buffer, with
+ * its chunk framing, and goes out the way a whole response does. */
+struct ez_stream {
+    struct conn *conn;       /* NULL when there's no stream, and once it's over */
+    const ez_stream_events *ev;
+    void *ctx;
+    long long length, taken; /* what was promised (or -1), and what has been written of it */
+    long long queued;        /* the same with framing, for the log */
+    bool chunked;
+    bool discard;            /* the client gets no body: an answer to HEAD, say */
+    bool begun;              /* the headers are on their way */
+    bool ended, aborted;     /* ez_stream_end(), ez_stream_abort() */
+    bool want_ready;
+    bool busy;               /* ready() is running, or waiting on a stack of its own */
+    bool lost;               /* the client has gone */
+    bool dirty;              /* on the worker's list of streams with something to do */
+    struct ez_stream *dirty_next;
+};
 
 /* The request a connection is handling. It lives in the connection, because in coroutine mode
  * and with deferred responses the handler outlives the call that started it. */
@@ -63,6 +85,7 @@ typedef struct task {
     struct task *resume_next; /* coroutines woken by ez_worker_resume_soon() */
     bool resume_queued;
     int ws_event; /* WS_EV_*: the WebSocket callback its coroutine runs */
+    ez_stream stream;
 } task;
 
 /* A coroutine waiting in ez_wait_fd(). It lives on that coroutine's stack. */
@@ -138,6 +161,7 @@ typedef struct worker {
     task *resume_head, *resume_tail;
     struct ez_watch *dead_watches;
     ez_ws *ws_dirty; /* WebSockets with output to flush */
+    ez_stream *stream_dirty;
     conn *again;     /* TLS connections whose decrypted input the socket won't announce */
 } worker;
 
@@ -157,6 +181,9 @@ static void process_input(worker *w, conn *c);
 static void on_readable(worker *w, conn *c);
 static void ws_begin(worker *w, conn *c);
 static void ws_unlink_dirty(worker *w, ez_ws *ws);
+static void stream_over(worker *w, conn *c, bool complete);
+static void stream_lost(worker *w, conn *c);
+static void stream_drained(worker *w, conn *c);
 
 static const char *http_date(worker *w)
 {
@@ -226,8 +253,11 @@ static void conn_close(worker *w, conn *c)
 {
     if (c->state == C_CLOSED)
         return;
-    if (c->state == C_HANDLING) /* only when stopping with a handler still waiting */
+    if (c->state == C_HANDLING || c->t.stream.conn) {
+        /* (C_HANDLING: only when stopping with a handler still waiting.) */
+        stream_over(w, c, false);
         ez_req_run_on_end(&c->t.req);
+    }
     c->state = C_CLOSED;
     if (c->registered)
         epoll_ctl(w->ep, EPOLL_CTL_DEL, c->fd, NULL);
@@ -513,8 +543,21 @@ static void linger_read(worker *w, conn *c)
     }
 }
 
+/* The connection broke while sending. */
+static void sending_failed(worker *w, conn *c)
+{
+    if (c->state == C_STREAM)
+        stream_lost(w, c);
+    else
+        conn_close(w, c);
+}
+
 static void response_finished(worker *w, conn *c)
 {
+    if (c->state == C_STREAM) {
+        stream_drained(w, c);
+        return;
+    }
     if (c->file_fd >= 0) {
         close(c->file_fd);
         c->file_fd = -1;
@@ -539,19 +582,28 @@ static void response_finished(worker *w, conn *c)
     queue_again(w, c);
 }
 
+/* The socket is full: carry on when it drains. A stream that isn't all there yet also wants to know
+ * when the client hangs up; one that is goes out like any response, also to a client that has closed
+ * its side for sending. */
+static void wait_to_send(worker *w, conn *c)
+{
+    bool more = c->state == C_STREAM && !c->t.stream.ended;
+    set_events(w, c, more ? EPOLLOUT | EPOLLRDHUP : EPOLLOUT);
+}
+
 /* TLS: the same as flush() below, through the stage: headers and body are copied in a record's
  * worth at a time, and files go by kernel TLS where the driver has it, or are read in. */
 static void flush_tls(worker *w, conn *c)
 {
     if (!stage_ready(c)) {
-        conn_close(w, c);
+        sending_failed(w, c);
         return;
     }
     for (;;) {
         if (c->stage_len) {
             int r = stage_drain(w, c);
             if (r < 0) {
-                conn_close(w, c);
+                sending_failed(w, c);
                 return;
             }
             if (r == 0)
@@ -580,7 +632,7 @@ static void flush_tls(worker *w, conn *c)
                 if (n == EZ_TLS_WANT_WRITE)
                     break;
                 if (n != EZ_TLS_NO_SENDFILE) { /* broken, or the file got shorter */
-                    conn_close(w, c);
+                    sending_failed(w, c);
                     return;
                 }
             }
@@ -589,7 +641,7 @@ static void flush_tls(worker *w, conn *c)
             if (n < 0 && errno == EINTR)
                 continue;
             if (n <= 0) {
-                conn_close(w, c);
+                sending_failed(w, c);
                 return;
             }
             c->stage_len = (size_t)n;
@@ -599,7 +651,7 @@ static void flush_tls(worker *w, conn *c)
         response_finished(w, c);
         return;
     }
-    set_events(w, c, EPOLLOUT); /* the socket is full: carry on when it drains */
+    wait_to_send(w, c);
 }
 
 /* Writes as much of the response as the socket takes. */
@@ -625,7 +677,7 @@ static void flush(worker *w, conn *c)
                     continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK)
                     break;
-                conn_close(w, c);
+                sending_failed(w, c);
                 return;
             }
             size_t sent = (size_t)n;
@@ -644,11 +696,11 @@ static void flush(worker *w, conn *c)
                     continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK)
                     break;
-                conn_close(w, c);
+                sending_failed(w, c);
                 return;
             }
             if (n == 0) { /* the file got shorter while we were sending it */
-                conn_close(w, c);
+                sending_failed(w, c);
                 return;
             }
             c->deadline = ez_now_ms() + w->cfg->write_timeout_ms;
@@ -657,12 +709,12 @@ static void flush(worker *w, conn *c)
         response_finished(w, c);
         return;
     }
-    set_events(w, c, EPOLLOUT); /* the socket is full: carry on when it drains */
+    wait_to_send(w, c);
 }
 
 static void begin_response(worker *w, conn *c)
 {
-    c->state = C_WRITING;
+    c->state = c->t.stream.begun ? C_STREAM : C_WRITING;
     c->deadline = ez_now_ms() + w->cfg->write_timeout_ms;
     flush(w, c);
 }
@@ -713,17 +765,30 @@ static void complete_request(worker *w, conn *c, bool async)
         ez_ws_free(c->ws); /* the handler failed after accepting: it never opened */
         c->ws = NULL;
     }
+    ez_stream *st = &t->stream;
+    if (st->conn && res->stream && st->aborted) /* given up on before anything was sent */
+        ez_res_reset_for_error(res, 500);
+    if (st->conn && !res->stream)
+        stream_over(w, c, false); /* an error or a redirect took its place */
     c->served++;
     bool keep = req->keep_alive && !t->force_close && !res->close && !w->draining &&
                 c->served < w->cfg->max_requests_per_conn && !ez_http_parser_is_upgrade(&c->parser);
     bool head_only = req->method == EZ_HEAD;
     bool has_body = ez_status_has_body(res->status) && !head_only;
+    if (st->conn) {
+        st->discard = !has_body;
+        if (st->discard)
+            st->queued = 0;
+        if (has_body && st->length < 0 && !st->chunked)
+            keep = false; /* only closing the connection says where it ends */
+    }
 
     ez_buf_reset(&c->out);
     c->out_off = c->body_off = 0;
     if (ez_res_serialize_head(res, &c->out, keep, req->http_minor, http_date(w)) != 0) {
         ez_buf_reset(&c->out);
         ez_res_reset_for_error(res, 500);
+        stream_over(w, c, false);
         has_body = !head_only;
         if (ez_res_serialize_head(res, &c->out, keep, req->http_minor, http_date(w)) != 0) {
             conn_close(w, c);
@@ -748,6 +813,14 @@ static void complete_request(worker *w, conn *c, bool async)
     }
     c->keep_alive = keep;
 
+    if (st->conn) { /* the request goes on until the stream is over */
+        st->begun = true;
+        st->queued += bytes - (c->body_pending ? (long long)c->body.len : 0);
+        begin_response(w, c);
+        if (async && c->state == C_READING)
+            process_input(w, c);
+        return;
+    }
     if (w->cfg->access_log)
         log_access(c, req, res, bytes, t->t0);
     ez_req_run_on_end(req);
@@ -785,6 +858,7 @@ static void ws_read(worker *w, conn *c);
 static void ws_lost(worker *w, conn *c);
 static void ws_event_done(conn *c, int kind);
 static void ws_process(worker *w, conn *c);
+static void stream_ready_done(worker *w, conn *c);
 
 void ez_worker_resume_soon(ez_coro *coro)
 {
@@ -809,7 +883,7 @@ static void run_ready(worker *w)
         if (!w->resume_head)
             w->resume_tail = NULL;
         t->resume_queued = false;
-        if (t->coro && (t->conn->state == C_HANDLING || t->conn->state == C_WS))
+        if (t->coro && (t->conn->state == C_HANDLING || t->conn->state == C_WS || t->conn->state == C_STREAM))
             resume_task(w, t);
     }
     while (w->ready_head) {
@@ -829,6 +903,23 @@ static void run_ready(worker *w)
         conn *c = ws->conn;
         if (c && c->state == C_WS)
             ws_flush(w, c);
+    }
+    /* Each stream once: one whose client keeps up could otherwise go on for as long as it has more,
+     * with everyone else waiting. What's left is for the next time round the loop. */
+    ez_stream *streams = w->stream_dirty;
+    w->stream_dirty = NULL;
+    while (streams) {
+        ez_stream *st = streams;
+        streams = st->dirty_next;
+        st->dirty = false;
+        conn *c = st->conn;
+        if (!c || c->state != C_STREAM)
+            continue;
+        if (c->deadline == NO_DEADLINE)
+            c->deadline = ez_now_ms() + w->cfg->write_timeout_ms;
+        flush(w, c);
+        if (c->state == C_READING) /* a pipelined request may be waiting behind it */
+            process_input(w, c);
     }
     for (int i = 0; i < AGAIN_PASSES && w->again; i++) {
         conn *c = w->again;
@@ -853,10 +944,222 @@ static void resume_task(worker *w, task *t)
         ws_process(w, t->conn);
         return;
     }
+    if (t->conn->state == C_STREAM) { /* a stream's ready() finished */
+        stream_ready_done(w, t->conn);
+        return;
+    }
     if (t->p.done)
         complete_request(w, t->conn, true);
     /* else the handler deferred its response: ez_defer_done() sends it */
 }
+
+/* ---- Responses in pieces ---- */
+
+static void stream_wake(ez_stream *st)
+{
+    worker *w = the_worker;
+    if (!w || st->dirty || !st->begun)
+        return; /* (before the headers go, complete_request() sends what's queued along with them) */
+    st->dirty = true;
+    st->dirty_next = w->stream_dirty;
+    w->stream_dirty = st;
+}
+
+ez_stream *ez_res_stream(ez_req *req, ez_res *res, long long length, const ez_stream_events *events, void *ctx)
+{
+    task *t = req && req->pipeline ? req->pipeline->owner : NULL;
+    if (!the_worker || !t || !t->conn || res != &t->res || !events || length < -1)
+        return NULL;
+    ez_stream *st = &t->stream;
+    if (st->conn || t->conn->ws || res->file_fd >= 0)
+        return NULL;
+    ez_buf_reset(res->body);
+    *st = (ez_stream){ .conn = t->conn, .ev = events, .ctx = ctx, .length = length,
+                       .chunked = length < 0 && req->http_minor >= 1, .want_ready = true };
+    res->stream = true;
+    res->stream_length = length;
+    res->failed = false;
+    return st;
+}
+
+int ez_stream_write(ez_stream *st, const void *data, size_t len)
+{
+    conn *c = st ? st->conn : NULL;
+    if (!c || st->ended || st->aborted || st->lost || len > LLONG_MAX / 2 ||
+        (st->length >= 0 && (long long)len > st->length - st->taken))
+        return -1;
+    if (st->discard || len == 0) {
+        st->taken += (long long)len;
+        return 0;
+    }
+    /* What has gone makes room, once it's worth moving the rest. */
+    ez_buf *b = &c->body;
+    if (c->body_off && (c->body_off == b->len || c->body_off >= STREAM_ENOUGH)) {
+        memmove(b->data, b->data + c->body_off, b->len - c->body_off);
+        b->len -= c->body_off;
+        c->body_off = 0;
+    }
+    char size[24];
+    int k = st->chunked ? snprintf(size, sizeof size, "%zx\r\n", len) : 0;
+    size_t framed = len + (size_t)k + (st->chunked ? 2 : 0);
+    if (framed < len || ez_buf_reserve(b, framed) != 0)
+        return -1;
+    (void)ez_buf_append(b, size, (size_t)k);
+    (void)ez_buf_append(b, data, len);
+    if (st->chunked)
+        (void)ez_buf_append(b, "\r\n", 2);
+    st->taken += (long long)len;
+    st->queued += (long long)framed;
+    stream_wake(st);
+    if (b->len - c->body_off < STREAM_ENOUGH)
+        return 0;
+    st->want_ready = true;
+    return 1;
+}
+
+void ez_stream_end(ez_stream *st)
+{
+    if (!st || !st->conn || st->ended || st->aborted)
+        return;
+    if (st->length >= 0 && st->taken < st->length) {
+        ez_log(EZ_LOG_WARN, "a stream ended after %lld of the %lld bytes it promised", st->taken, st->length);
+        ez_stream_abort(st);
+        return;
+    }
+    if (st->chunked && !st->discard && !st->lost) {
+        if (ez_buf_append(&st->conn->body, "0\r\n\r\n", 5) != 0) {
+            ez_stream_abort(st);
+            return;
+        }
+        st->queued += 5;
+    }
+    st->ended = true;
+    stream_wake(st);
+}
+
+void ez_stream_abort(ez_stream *st)
+{
+    if (!st || !st->conn || st->ended || st->aborted)
+        return;
+    st->aborted = true;
+    stream_wake(st);
+}
+
+/* Calls close(), for a stream that was started, whether or not any of it was sent. */
+static void stream_over(worker *w, conn *c, bool complete)
+{
+    ez_stream *st = &c->t.stream;
+    if (!st->conn)
+        return;
+    if (st->dirty) {
+        for (ez_stream **pp = &w->stream_dirty; *pp; pp = &(*pp)->dirty_next) {
+            if (*pp == st) {
+                *pp = st->dirty_next;
+                break;
+            }
+        }
+        st->dirty = false;
+    }
+    if (st->begun && w->cfg->access_log)
+        log_access(c, &c->t.req, &c->t.res, st->queued, c->t.t0);
+    st->conn = NULL; /* close() can't write any more */
+    c->t.res.stream = false;
+    if (st->ev->close)
+        st->ev->close(st, complete, st->ctx);
+}
+
+/* The client has gone. While ready() waits, its stack holds on to the connection, so that stays until
+ * it has finished. */
+static void stream_lost(worker *w, conn *c)
+{
+    ez_stream *st = &c->t.stream;
+    if (!st->busy) {
+        conn_close(w, c);
+        return;
+    }
+    st->lost = true;
+    ez_buf_reset(&c->out);
+    ez_buf_reset(&c->body);
+    c->out_off = c->body_off = 0;
+    c->stage_len = c->stage_off = 0;
+    c->deadline = NO_DEADLINE;
+    unregister_conn(w, c);
+}
+
+static void stream_ready_done(worker *w, conn *c)
+{
+    ez_stream *st = &c->t.stream;
+    st->busy = false;
+    if (st->lost)
+        conn_close(w, c);
+    else
+        stream_wake(st); /* it may have ended while everything before had already gone */
+}
+
+static void run_stream_ready(void *arg)
+{
+    ez_stream *st = &((task *)arg)->stream;
+    st->ev->ready(st, st->ctx);
+}
+
+static void stream_ready(worker *w, conn *c)
+{
+    task *t = &c->t;
+    t->stream.want_ready = false;
+    if (!t->stream.ev->ready)
+        return;
+    t->stream.busy = true;
+    if (w->app->run_mode == EZ_RUN_COROUTINE) {
+        t->coro = ez_coro_new(w->app->stack_size, run_stream_ready, t);
+        if (t->coro) {
+            if (!ez_coro_resume(t->coro))
+                return; /* waiting: resume_task() carries on */
+            ez_coro_free(t->coro);
+            t->coro = NULL;
+            t->stream.busy = false;
+            return;
+        }
+        ez_log(EZ_LOG_WARN, "no memory for a stack; running a stream's callback inline");
+    }
+    run_stream_ready(t);
+    t->stream.busy = false;
+}
+
+/* Everything queued has gone: on to what comes after the stream, or to the next piece. */
+static void stream_drained(worker *w, conn *c)
+{
+    ez_stream *st = &c->t.stream;
+    ez_buf_reset(&c->out);
+    ez_buf_reset(&c->body);
+    c->out_off = c->body_off = 0;
+    if (st->discard && !st->ended) { /* nobody is waiting for the pieces */
+        st->ended = true;
+        st->aborted = false;
+    }
+    if ((st->ended || st->aborted) && !st->busy) {
+        if (st->aborted) {
+            /* A chunked body without its last chunk, or one that's too short, speaks for itself.
+             * Where closing the connection would mean the end, it's reset instead. */
+            struct linger reset = { .l_onoff = 1, .l_linger = 0 };
+            if (st->length < 0 && !st->chunked && !c->tls)
+                setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+            conn_close(w, c);
+            return;
+        }
+        stream_over(w, c, true);
+        ez_req_run_on_end(&c->t.req);
+        ez_arena_reset(&c->arena);
+        c->state = C_WRITING;
+        response_finished(w, c);
+        return;
+    }
+    c->deadline = NO_DEADLINE;
+    set_events(w, c, EPOLLRDHUP);
+    if (c->state == C_STREAM && st->want_ready && !st->busy)
+        stream_ready(w, c);
+}
+
+/* ---- The --http-port listener ---- */
 
 /* --http-port: an ACME challenge file from --acme-dir, or a redirect to the same URL over HTTPS. */
 static bool acme_token_ok(ez_str t)
@@ -964,6 +1267,7 @@ static void handle_request(worker *w, conn *c)
     t->t0 = ez_now_us();
     t->force_close = false;
     t->coro = NULL;
+    memset(&t->stream, 0, sizeof t->stream);
 
     int err = 0;
     if (!ez_http_parser_request(&c->parser, req))
@@ -1147,7 +1451,7 @@ static void conn_event(worker *w, conn *c, uint32_t events)
         if (c->state == C_WS)
             ws_lost(w, c);
         else
-            conn_close(w, c);
+            sending_failed(w, c);
         return;
     }
     switch (c->state) {
@@ -1159,6 +1463,15 @@ static void conn_event(worker *w, conn *c, uint32_t events)
         if (events & (EPOLLOUT | EPOLLHUP)) {
             flush(w, c);
             /* A pipelined request may already be waiting in the buffer. */
+            if (c->state == C_READING)
+                process_input(w, c);
+        }
+        break;
+    case C_STREAM:
+        if ((events & EPOLLHUP) || ((events & EPOLLRDHUP) && !c->t.stream.ended)) { /* nobody's there */
+            stream_lost(w, c);
+        } else if (events & EPOLLOUT) {
+            flush(w, c);
             if (c->state == C_READING)
                 process_input(w, c);
         }
@@ -1190,7 +1503,7 @@ int ez_worker_ws_attach(ez_req *req, ez_ws *ws)
 {
     worker *w = the_worker;
     task *t = req && req->pipeline ? req->pipeline->owner : NULL;
-    if (!w || !t || !t->conn || t->conn->ws)
+    if (!w || !t || !t->conn || t->conn->ws || t->stream.conn)
         return -1;
     ws->max_message = w->cfg->limits.max_body_bytes > 125 ? w->cfg->limits.max_body_bytes : 125;
     ez_buf_init(&ws->msg, ws->max_message);
@@ -1465,7 +1778,7 @@ static void check_waiters(worker *w, uint64_t now)
 /* How long epoll_wait may sleep before the next waiter's deadline or the next tick. */
 static int wait_timeout(const worker *w, uint64_t now, uint64_t next_tick)
 {
-    if (w->again)
+    if (w->again || w->stream_dirty)
         return 0;
     uint64_t until = next_tick;
     for (const waiter *wt = w->waiters; wt; wt = wt->next)
@@ -1580,7 +1893,7 @@ static void check_timeouts(worker *w, uint64_t now)
         if (now >= c->deadline && c->state != C_HANDLING) {
             if (c->state == C_READING && c->parser.in_message)
                 ez_log(EZ_LOG_DEBUG, "%s: request timed out", c->peer);
-            conn_close(w, c);
+            sending_failed(w, c);
         }
         c = next;
     }
@@ -1704,10 +2017,9 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, int re
             run_ready(&w);
         }
         now = ez_now_ms();
-        if (w.waiters) {
+        if (w.waiters)
             check_waiters(&w, now);
-            run_ready(&w);
-        }
+        run_ready(&w); /* (also for what the last round left over, when there were no events) */
         free_dead(&w);
 
         if (now >= next_tick) {

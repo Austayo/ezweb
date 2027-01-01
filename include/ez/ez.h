@@ -250,6 +250,56 @@ typedef struct ez_defer ez_defer;
 ez_defer *ez_res_defer(ez_req *req);
 void ez_defer_done(ez_defer *defer, int rc);
 
+/* ---- Sending a response in pieces ----
+ * For a response that's too big to hold in memory, or that isn't all there yet: an export, a download
+ * from somewhere else, live updates (text/event-stream). A handler sets the status and headers, calls
+ * ez_res_stream(), and returns; the pieces follow.
+ *
+ *   static void more(ez_stream *out, void *ctx)
+ *   {
+ *       counter *c = ctx;
+ *       while (c->i < c->n) {
+ *           char line[32];
+ *           int len = snprintf(line, sizeof line, "%ld\n", c->i++);
+ *           if (ez_stream_write(out, line, (size_t)len) != 0)
+ *               return;                   // enough for now: called again when it has gone
+ *       }
+ *       ez_stream_end(out);
+ *   }
+ *   static const ez_stream_events counting = { .ready = more };
+ *   ...
+ *       return ez_res_stream(req, res, -1, &counting, c) ? 0 : -1;
+ *
+ * Pieces can be written from anywhere in the same worker, not only from ready(): an ez_watch_fd()
+ * callback, say. Writing only queues them, so it never waits. */
+typedef struct ez_stream ez_stream;
+typedef struct ez_stream_events {
+    /* There's room for more: once the headers have gone, and then each time everything queued has
+     * gone after an ez_stream_write() that returned 1. Runs like a handler: in coroutine mode it may
+     * wait (for a database, say). May be NULL. */
+    void (*ready)(ez_stream *stream, void *ctx);
+    /* The stream is over, and can't be used after this. complete: all of it was sent; otherwise the
+     * client went away, it was given up on, or the handler failed after starting it. Runs exactly once
+     * for every stream, on the worker's own stack, so it must not wait. May be NULL. */
+    void (*close)(ez_stream *stream, bool complete, void *ctx);
+} ez_stream_events;
+
+/* Makes the response a stream of length bytes, or of any length when it's -1. Replaces what was
+ * written to the body before; ez_res_write() and the like fail afterwards. events must stay valid
+ * while it lasts (a static struct is usual). The request, and memory from ez_req_alloc(), last until
+ * close() has run. NULL outside a worker, or when the response already is a stream, a file or a
+ * WebSocket. */
+ez_stream *ez_res_stream(ez_req *req, ez_res *res, long long length, const ez_stream_events *events, void *ctx);
+/* Queues a piece. Returns 0; or 1 when it took it, but that's enough until ready() is called; or -1,
+ * taking nothing, when the stream is over, the piece goes past the length given, or the client has
+ * fallen so far behind that the queue is full (16 MiB, the same limit as a response). */
+int ez_stream_write(ez_stream *stream, const void *data, size_t len);
+/* That was all of it. Short of the length given, it counts as ez_stream_abort(). */
+void ez_stream_end(ez_stream *stream);
+/* Something went wrong part way: sends what's queued, then closes the connection in a way that tells
+ * the client it didn't get everything. */
+void ez_stream_abort(ez_stream *stream);
+
 /* ---- Logging ----
  * Writes a line to the server's log (standard error) with the time and the process it came from,
  * when level is no more detailed than --log-level. */
