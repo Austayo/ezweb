@@ -758,16 +758,7 @@ static int csrf_middleware(ez_req *req, ez_res *res, ez_next *next, void *ctx)
         return -1;
     ez_str c;
     bool had = ez_req_cookie(req, CSRF_COOKIE, &c) && decode_token(c, r->csrf_secret);
-    if (!had) {
-        char v[EZ_BASE64_LEN(32)];
-        if (ez_random(r->csrf_secret, sizeof r->csrf_secret) != 0)
-            return -1;
-        ez_base64_encode(r->csrf_secret, sizeof r->csrf_secret, v, true);
-        ez_cookie_opts o = { .secure = sec->secure, .same_site = sec->same_site };
-        if (ez_res_cookie(res, CSRF_COOKIE, v, &o) != 0)
-            return -1;
-    }
-    r->csrf_ready = true;
+    r->csrf_ready = had;
     bool unsafe = req->method != EZ_GET && req->method != EZ_HEAD && req->method != EZ_OPTIONS;
     if (unsafe) {
         bool skipped = false;
@@ -808,8 +799,21 @@ const char *ez_csrf_token(ez_req *req)
     const struct ez_security *sec = req_sec(req);
     struct ez_sec_req *r = req ? req->sec : NULL;
     uint8_t raw[32], mac[EZ_SHA256_LEN];
-    if (!sec || !sec->csrf || !r || !r->csrf_ready || ez_random(raw, 16) != 0)
+    if (!sec || !sec->csrf || !r || ez_random(raw, 16) != 0)
         return NULL;
+    if (!r->csrf_ready) {
+        /* The first token this browser's given: with the cookie it goes with. (Not before: a cookie
+         * on a page or a file that has no form would only keep it out of shared caches.) */
+        ez_res *res = req->pipeline ? req->pipeline->res : NULL;
+        char v[EZ_BASE64_LEN(32)];
+        if (!res || ez_random(r->csrf_secret, sizeof r->csrf_secret) != 0)
+            return NULL;
+        ez_base64_encode(r->csrf_secret, sizeof r->csrf_secret, v, true);
+        ez_cookie_opts o = { .secure = sec->secure, .same_site = sec->same_site };
+        if (ez_res_cookie(res, CSRF_COOKIE, v, &o) != 0)
+            return NULL;
+        r->csrf_ready = true;
+    }
     csrf_mac(sec, r->csrf_secret, csrf_sid(req), raw, mac);
     memcpy(raw + 16, mac, 16);
     char *out = ez_arena_alloc(req->arena, EZ_BASE64_LEN(32));

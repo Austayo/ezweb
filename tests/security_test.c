@@ -306,6 +306,9 @@ static void test_csrf(void)
     jar j = { 0 };
     resp r;
     char token[64], body[160], extra[256];
+    /* No token, no cookie. */
+    CHECK(browse(&j, "GET", "/whoami", NULL, NULL, &r) && r.status == 200 && !set_cookie(&r, "ez_csrf"));
+    resp_free(&r);
     CHECK(fresh_token(&j, token, sizeof token));
     CHECK(strlen(j.csrf) == 43);
 

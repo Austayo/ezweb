@@ -77,7 +77,7 @@ ez_session_end(req);                           <span class="c">/* deletes it, an
 <h2 id="csrf">CSRF protection</h2>
 <p>A cross-site request forgery is another site's page making the browser send a request to yours, with your user's cookies attached. <code>ez_csrf(app)</code> turns on two defences:</p>
 <ul>
-  <li>Every POST, PUT, PATCH and DELETE must carry a token from <code>ez_csrf_token(req)</code>, in a form field named <code>_csrf</code> or an <code>X-CSRF-Token</code> header. Tokens are tied to a cookie and, when there is one, to the session, so they stop working when the user signs in or out.</li>
+  <li>Every POST, PUT, PATCH and DELETE must carry a token from <code>ez_csrf_token(req)</code>, in a form field named <code>_csrf</code> or an <code>X-CSRF-Token</code> header. Tokens are tied to a cookie and, when there is one, to the session, so they stop working when the user signs in or out. The cookie comes with the first token, so pages and files without a form set none.</li>
   <li>The request must not come from another site, judged by the <code>Origin</code> and <code>Sec-Fetch-Site</code> headers browsers send.</li>
 </ul>
 <p>Anything else gets 403. In a page, put the field in every form:</p>

@@ -24,9 +24,10 @@ ez_static(app, "/static", "www");     <span class="c">/* /static/site.css  →  
 <p>Files are sent straight from disk to the network with <code>sendfile</code>, without passing through the response buffer, so large downloads cost no memory and don't count against the 16 MiB response limit. A slow client only ties up its own connection.</p>
 
 <h2 id="caching">Caching</h2>
-<p>The <code>ETag</code> is made from the file's size and modification time. With <code>Cache-Control: no-cache</code>, a browser may keep a copy but checks with the server before each use, which costs a small 304 round trip and means a changed file is seen at once. Files are opened on every request, so replacing a file in the directory takes effect immediately, without a restart.</p>
+<p>Put something that changes with the file in its link, <code>/static/site.css?v=3f2a9c</code> say, and the answer is <code>Cache-Control: public, max-age=31536000, immutable</code>: browsers and shared caches keep it for a year without asking again, and a changed file is fetched at once because its link has changed. A hash of the file's contents, worked out when the app starts, does well.</p>
+<p>Without <code>?v=</code> the answer is <code>Cache-Control: no-cache</code>: a browser may keep a copy but checks with the server before each use (by the <code>ETag</code>, made from the file's size and modification time), which costs a small 304 round trip and means a changed file is seen at once. Files are opened on every request, so replacing a file in the directory takes effect immediately, without a restart.</p>
 <div class="callout warn"><strong>Replace files, not the directory</strong><p>The directory itself is opened once, when the server starts. If a deployment swaps in a new directory (renaming it, or repointing a symlink), the server keeps serving the old one until it is fully restarted; a <code>SIGHUP</code> rolling restart isn't enough, because the new workers inherit the same open directory. Copy new files into place instead, or restart.</p></div>
-<p>Not supported yet: range requests (resuming downloads, seeking in video), compression, and long-lived caching for file names that carry a content hash.</p>
+<p>Not supported yet: range requests (resuming downloads, seeking in video) and compression.</p>
 
 <h2 id="types">Content types</h2>
 <p>The type comes from the file extension, ignoring case:</p>

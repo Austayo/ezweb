@@ -319,6 +319,15 @@ static void test_static(void)
     resp_free(&r);
     CHECK(status_of("GET /static/site.css HTTP/1.1\r\nHost: t\r\nIf-None-Match: \"other\"\r\n\r\n") == 200);
 
+    /* A link that changes with the file: kept. */
+    CHECK(get("/static/site.css?v=1a2b3c", &r) && r.status == 200);
+    CHECK(hdr_is(&r, "Cache-Control", "public, max-age=31536000, immutable"));
+    resp_free(&r);
+    CHECK(get("/static/site.css?w=1", &r) && hdr_is(&r, "Cache-Control", "no-cache"));
+    resp_free(&r);
+    CHECK(get("/static/missing.css?v=1", &r) && r.status == 404 && !hdr(&r, "Cache-Control"));
+    resp_free(&r);
+
     CHECK(get("/static/alias.css", &r) && r.status == 200 && body_has(&r, "margin"));
     resp_free(&r);
 
