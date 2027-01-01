@@ -1,0 +1,72 @@
+@page "/proxy"
+@layout layout
+<p>ezweb can sit in front of a web app you already have, and pass on to it every request it has no route for. So you can move an app to ezweb one page at a time, without visitors noticing: the address stays the same, and each page comes from wherever it lives by now.</p>
+<pre><code><span class="k">#include</span> &lt;ez/proxy.h&gt;
+
+<span class="k">static int</span> setup(ez_app *app)
+{
+    <span class="k">if</span> (ez_route(app, EZ_GET, "/jobs", jobs_page, NULL) != 0)     <span class="c">/* moved already */</span>
+        <span class="k">return</span> -1;
+    <span class="k">return</span> ez_proxy(app, "/", "http://127.0.0.1:5000", NULL);      <span class="c">/* the rest: the app behind */</span>
+}</code></pre>
+<p>It's in the core library, in <code>&lt;ez/proxy.h&gt;</code>, and works in every <a href="/run-modes">run mode</a>: only the request that waits for the app behind waits.</p>
+
+<h2 id="which">Which requests go where</h2>
+<ul>
+  <li><strong>Routes come first,</strong> wherever in setup they're added, and method by method. Above, <code>GET /jobs</code> is ezweb's, and <code>POST /jobs</code> still goes to the app behind until you add a route for it. So a page and its form can move one after the other.</li>
+  <li><strong>The prefix</strong> is the second argument: <code>"/"</code> for everything, or <code>"/shop"</code> for what's under that. There can be up to 16, with different apps behind them; the longest that matches counts.</li>
+  <li><strong>The path isn't changed.</strong> The app behind has to serve a page at the same address as before.</li>
+  <li><strong>Static files</strong> under an <code>ez_static()</code> prefix are ezweb's, and one that isn't there is a 404, not a question for the app behind.</li>
+  <li>The address can be <code>http://host</code>, <code>http://host:port</code> or <code>unix:/path/to/socket</code>. A name is looked up when it's first needed, and again when a connection fails.</li>
+</ul>
+
+<h2 id="sees">What the app behind sees</h2>
+<p>The request as the visitor sent it, its <code>Host</code> included, apart from this:</p>
+<table>
+  <thead><tr><th>Header</th><th>What happens to it</th></tr></thead>
+  <tbody>
+    <tr><td><code>X-Forwarded-For</code></td><td>Set to the visitor's address, as <code>ez_req_client_ip()</code> gives it</td></tr>
+    <tr><td><code>X-Forwarded-Proto</code></td><td><code>https</code> or <code>http</code>, whichever the visitor used</td></tr>
+    <tr><td><code>X-Forwarded-Host</code></td><td>The host the visitor asked for</td></tr>
+    <tr><td>your <code>user_header</code></td><td>Who is signed in, if you ask for it (see below)</td></tr>
+    <tr><td><code>Cookie</code></td><td>Without ezweb's own session and CSRF cookies</td></tr>
+  </tbody>
+</table>
+<p>A visitor can't set the first four themselves. Theirs are taken out, with anything else that starts with <code>X-Forwarded-</code>, and <code>Forwarded</code> and <code>X-Real-IP</code>, also when they're spelt with underscores: many apps can't tell those from dashes. Tell the app behind to believe these headers (ASP.NET Core: <code>UseForwardedHeaders</code>; Express: <code>trust proxy</code>; Django: <code>SECURE_PROXY_SSL_HEADER</code>), so that it knows when it's being visited over HTTPS.</p>
+
+<h2 id="back">What the visitor sees</h2>
+<p>The app's answer, with the app's headers, error pages included. The headers ezweb adds to its own pages, such as <code>X-Frame-Options</code>, aren't added to these; ones that your <a href="/middleware">middleware</a> sets are. Answers of any size go through as they come, at the visitor's pace, and so do live updates (<code>text/event-stream</code>).</p>
+<p>When there's no answer to pass on, the visitor gets yours, through the <a href="/responses#errors">status page</a>:</p>
+<table>
+  <thead><tr><th>Status</th><th>When</th></tr></thead>
+  <tbody>
+    <tr><td>502</td><td>The app can't be reached, or its answer isn't proper HTTP. The log says what was wrong.</td></tr>
+    <tr><td>504</td><td>It didn't answer in time.</td></tr>
+    <tr><td>413</td><td>The request's body is over <code>--max-body-bytes</code> (1 MB unless you say otherwise). Bodies are read whole before they're passed on.</td></tr>
+    <tr><td>400</td><td>The path has <code>..</code>, <code>//</code> or the like in it (see below).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="options">Options</h2>
+<pre><code><span class="k">static const</span> ez_proxy_opts opts = { .user_header = "X-Forwarded-User", .timeout_ms = 120000 };
+ez_proxy(app, "/", "http://127.0.0.1:5000", &amp;opts);</code></pre>
+<table>
+  <thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>user_header</code></td><td>none</td><td>A header with the name of whoever is signed in (<code>ez_user()</code>). It's left out when nobody is.</td></tr>
+    <tr><td><code>connect_timeout_ms</code></td><td>5000</td><td>How long the app may take to accept a connection</td></tr>
+    <tr><td><code>timeout_ms</code></td><td>60000</td><td>How long it may say nothing, before it answers and between two pieces of its answer. An event stream may be quiet for as long as it likes.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="signing-in">Signing in while you move</h2>
+<p>Middleware runs for these requests as for any other, so <a href="/security">sessions</a>, <code>ez_protect()</code> and rate limits work in front of the app behind. The simplest way to have one sign-in for both is to move that page first: sign people in with <code>ez_sign_in()</code>, and give the app behind their name in <code>user_header</code>. It then has to take that header's word for it, which is only safe when <strong>nothing but ezweb can reach it</strong>: have it listen on <code>127.0.0.1</code> or a Unix socket.</p>
+<p><code>ez_csrf()</code> leaves these requests alone. Its tokens are for forms on ezweb's pages, and the app behind has its own way.</p>
+
+<h2 id="care">What to take care of</h2>
+<ul>
+  <li><strong><code>ez_protect()</code> doesn't replace the app's own checks.</strong> ezweb refuses paths that could mean another than they seem to: with <code>.</code>, <code>..</code> or <code>//</code> in them, also encoded or behind a backslash or semicolon. But it can't know everything the app does with a path. One that doesn't mind capitals, as most ASP.NET apps don't, serves <code>/Admin</code> to anybody when only <code>/admin</code> is protected.</li>
+  <li><strong>The connection to the app isn't encrypted.</strong> Keep it on the same machine or a private network; <code>https://</code> is refused.</li>
+  <li><strong>A form is never sent twice.</strong> Connections to the app are kept and used again, but not for <code>POST</code> and the like, where there'd be no telling whether a request that got lost had been dealt with.</li>
+  <li><strong>WebSockets</strong> don't go through yet.</li>
+</ul>

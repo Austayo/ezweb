@@ -77,7 +77,7 @@
 </ul>
 
 <h2 id="not-yet">Not in ezweb yet</h2>
-<p>WebAssembly extensions and a reverse proxy are planned, and HTTP/2 isn't supported; see <a href="/roadmap">Roadmap</a>.</p>
+<p>WebAssembly extensions are planned, and HTTP/2 isn't supported; see <a href="/roadmap">Roadmap</a>.</p>
 
 <h2 id="contents">In this section</h2>
 <ul class="cards">

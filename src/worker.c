@@ -975,7 +975,8 @@ ez_stream *ez_res_stream(ez_req *req, ez_res *res, long long length, const ez_st
         return NULL;
     ez_buf_reset(res->body);
     *st = (ez_stream){ .conn = t->conn, .ev = events, .ctx = ctx, .length = length,
-                       .chunked = length < 0 && req->http_minor >= 1, .want_ready = true };
+                       .chunked = length < 0 && req->http_minor >= 1, .discard = req->method == EZ_HEAD,
+                       .want_ready = true };
     res->stream = true;
     res->stream_length = length;
     res->failed = false;
@@ -1021,7 +1022,7 @@ void ez_stream_end(ez_stream *st)
 {
     if (!st || !st->conn || st->ended || st->aborted)
         return;
-    if (st->length >= 0 && st->taken < st->length) {
+    if (st->length >= 0 && st->taken < st->length && !st->discard) { /* (HEAD gets no body anyway) */
         ez_log(EZ_LOG_WARN, "a stream ended after %lld of the %lld bytes it promised", st->taken, st->length);
         ez_stream_abort(st);
         return;
@@ -1294,6 +1295,11 @@ static void handle_request(worker *w, conn *c)
     t->p = (ez_pipeline){ .app = w->app, .req = req, .res = &t->res, .allow = t->allow,
                           .on_done = pipeline_done, .owner = t };
     t->p.route = ez_router_match(&w->app->router, req, &t->p.fn, &t->p.ctx, t->allow, sizeof t->allow);
+    if (t->p.route != EZ_ROUTE_FOUND && (t->p.ctx = ez_proxy_match(w->app, req)) != NULL) {
+        t->p.route = EZ_ROUTE_FOUND;
+        t->p.fn = ez_proxy_handle;
+        req->proxied = true;
+    }
     if (w->app->run_mode == EZ_RUN_COROUTINE) {
         t->coro = ez_coro_new(w->app->stack_size, run_pipeline, t);
         if (!t->coro) {
@@ -2024,6 +2030,7 @@ int ez_worker_run(const ez_config *cfg, const ez_app *app, int listen_fd, int re
 
         if (now >= next_tick) {
             check_timeouts(&w, now);
+            ez_proxy_tick(app, now);
             ez_pubsub_poll(); /* in case another process took this slot's wake-up */
             run_ready(&w);
             resume_accept(&w);

@@ -10,9 +10,9 @@ change and share it, but not sell it. See [Licence](#licence).
 Status: milestones 1 to 4 are done, and most of 5 and 6. Built: the HTTP server core, Razor-style
 pages compiled to C, three run modes (inline, coroutines, callbacks), databases (SQLite and
 PostgreSQL add-ons, typed queries, migrations), sessions, sign-in, CSRF, rate limits, Argon2id
-passwords, HTTPS with the private key in a process of its own, WebSockets, sandboxed workers
-and a dev mode that reloads the browser. Still to come: WebAssembly extensions, a reverse proxy
-and the ASP.NET Core benchmark (see the roadmap below).
+passwords, HTTPS with the private key in a process of its own, WebSockets, sandboxed workers,
+a dev mode that reloads the browser, and a reverse proxy for moving an existing app across one page at
+a time. Still to come: WebAssembly extensions and the ASP.NET Core benchmark (see the roadmap below).
 
 The full documentation is in [docs/](docs), a site that is itself an ezweb app: build and run
 it to read it (see [docs/README.md](docs/README.md)). [examples/demo](examples/demo) is a
@@ -52,6 +52,9 @@ complete example app.
   `ez_protect` for paths, CSRF tokens and same-site checks, rate limits per client or per key,
   and `--trust-proxy`. The `ez_password` add-on hashes with Argon2id (libsodium) on a thread of
   its own.
+- **Reverse proxy** (`<ez/proxy.h>`): requests ezweb has no route for go to an app behind it, so that
+  one can move across a page at a time. Answers of any size at the visitor's pace, connections used
+  again, forms never sent twice, and a strict response parser of its own, fuzzed against llhttp.
 - **HTTPS** (the `ez_tls` add-on, OpenSSL 3): TLS 1.2 and 1.3 with AEAD ciphers only. The
   private key stays in a small sandboxed process that signs handshakes for the workers, so a
   bug in a worker can't leak it. AES-GCM comes first on processors with AES instructions,
@@ -254,7 +257,7 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
 ## Tests
 
-`ctest` runs eighteen suites (fewer when optional software is missing). The first three:
+`ctest` runs nineteen suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
   - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
@@ -289,7 +292,8 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
   The server's log is left in `build/<preset>/itest-server.log`.
 
 The others each start a real server where they can: **async** (the run modes), **stream**
-(responses in pieces, and clients that stall or vanish), **db_unit** and
+(responses in pieces, and clients that stall or vanish), **proxy** (the reverse proxy, with an app
+behind it that does all it shouldn't), **db_unit** and
 **db** (the database layer with SQLite), **queries** and **sqlc** (generated query code, and
 `ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
 the protocol), **pg_real** (the same add-on against a real PostgreSQL, which the test starts for
@@ -333,10 +337,12 @@ Testing page ([docs/pages/testing.csp](docs/pages/testing.csp)).
 ## Layout
 
 ```
-include/ez/ez.h        core API; db.h, security.h, websocket.h, sandbox.h, crypto.h beside it
+include/ez/ez.h        core API; db.h, security.h, websocket.h, proxy.h and more beside it
 src/master.c           command line, listening socket, worker supervision, restarts
 src/worker.c           event loop: connections, timeouts, writing responses, draining
 src/http_parser.c      strict HTTP/1.1 request parser with size limits
+src/http_response.c    and one for responses, for the proxy
+src/proxy.c            the reverse proxy
 src/scan.c             byte scanning with SSE2, AVX2 or NEON, and plain C
 src/request.c          request accessors, query strings, path splitting
 src/response.c         response building and serialisation
@@ -378,9 +384,8 @@ tests/, fuzz/, bench/  tests, fuzzing and the parser benchmark
    seccomp/Landlock sandboxing of workers, and HTTPS through OpenSSL with the private key held
    in a separate, sandboxed process, using AES-GCM where the processor has AES instructions and
    ChaCha20-Poly1305 where it doesn't (the Raspberry Pi 4).
-5. **Extensibility**: WebSockets and dev-mode reloading are built. Still to come: WebAssembly
-   plugins (WAMR), and a reverse proxy so an existing web app can run behind ezweb and move
-   across one page at a time.
+5. **Extensibility**: WebSockets, dev-mode reloading and the reverse proxy are built. Still to come:
+   WebSockets through the proxy, and WebAssembly plugins (WAMR).
 6. **Postgres**: the driver is built. Still to come: a benchmark against an equivalent ASP.NET
    Core app on a Cortex-A72.
 

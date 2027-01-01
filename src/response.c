@@ -129,6 +129,7 @@ void ez_res_reset_for_error(ez_res *res, int status)
     res->failed = false;
     res->upgrade = false;
     res->stream = false;
+    res->as_is = false;
     res->status = status;
     res->error_page = status >= 400;
     ez_buf_reset(res->body);
@@ -295,7 +296,7 @@ int ez_res_serialize_head(const ez_res *res, ez_buf *out, bool keep_alive, unsig
             rc |= ez_buf_printf(out, "Content-Length: %lld\r\n", body_len);
         else if (http_minor >= 1) /* an HTTP/1.0 client reads until the connection closes */
             rc |= ez_buf_puts(out, "Transfer-Encoding: chunked\r\n");
-        if (!res->has_content_type)
+        if (!res->has_content_type && !res->as_is)
             rc |= ez_buf_puts(out, "Content-Type: text/plain; charset=utf-8\r\n");
     }
     if (res->upgrade && res->status == 101)
@@ -304,7 +305,8 @@ int ez_res_serialize_head(const ez_res *res, ez_buf *out, bool keep_alive, unsig
         rc |= ez_buf_puts(out, "Connection: close\r\n");
     else if (http_minor == 0)
         rc |= ez_buf_puts(out, "Connection: keep-alive\r\n");
-    rc |= ez_buf_puts(out, "X-Content-Type-Options: nosniff\r\n"
+    if (!res->as_is)
+        rc |= ez_buf_puts(out, "X-Content-Type-Options: nosniff\r\n"
                            "X-Frame-Options: DENY\r\n"
                            "Referrer-Policy: same-origin\r\n");
     for (size_t i = 0; i < res->nheaders; i++) {

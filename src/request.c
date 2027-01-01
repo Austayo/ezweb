@@ -215,6 +215,25 @@ bool ez_req_is_https(const ez_req *req)
            ez_str_ieq_cstr(proto, "https");
 }
 
+bool ez_req_under(const ez_req *req, const char *prefix)
+{
+    const char *p = prefix + 1;
+    size_t i = 0;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        if (n > 0) {
+            if (i >= req->nseg || req->seg[i].len != n || memcmp(req->seg[i].ptr, p, n) != 0)
+                return false;
+            i++;
+        }
+        if (!slash)
+            break;
+        p = slash + 1;
+    }
+    return true;
+}
+
 const char *ez_req_client_ip(ez_req *req)
 {
     const char *peer = req->peer ? req->peer : "";
@@ -316,6 +335,14 @@ int ez_req_split_path(ez_req *req)
 }
 
 /* True when origin ("scheme://host[:port]") names the host the request was sent to. */
+ez_str ez_req_outer_host(const ez_req *req)
+{
+    ez_str h = { "", 0 };
+    if (!(from_trusted_proxy(req) && ez_req_header(req, "X-Forwarded-Host", &h) && h.len))
+        (void)ez_req_header(req, "Host", &h);
+    return h;
+}
+
 bool ez_req_same_origin(const ez_req *req, ez_str origin)
 {
     const char *sep = NULL;

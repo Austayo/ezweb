@@ -1,6 +1,7 @@
 /* Unit tests for the pieces that don't need a socket: memory, text helpers, request parsing,
  * routing, static path checks and response building. */
 #include "ez_internal.h"
+#include "ez/proxy.h"
 #include "ez/crypto.h"
 #include "ez/security.h"
 
@@ -1291,6 +1292,151 @@ static void test_shared_rate(void)
     ez_security_free(&app);
 }
 
+/* ---- The reverse proxy ---- */
+
+/* Reads in as one response, in pieces of step: 1 when it's whole, 0 when it's cut short, -1 when it's
+ * refused. What was left over counts as cut short. The body goes to out. */
+static int read_response(const char *in, size_t n, size_t step, bool head, ez_response_parser *rp, ez_buf *out)
+{
+    ez_response_next(rp, head);
+    ez_buf_reset(out);
+    for (size_t pos = 0; pos < n;) {
+        size_t k = n - pos < step ? n - pos : step;
+        ez_response_event ev;
+        do {
+            size_t used = 0;
+            ez_str piece = { NULL, 0 };
+            ev = ez_response_feed(rp, in + pos, k, &used, &piece);
+            pos += used;
+            k -= used;
+            if (ev == EZ_RESPONSE_BODY)
+                CHECK(ez_buf_append(out, piece.ptr, piece.len) == 0);
+            if (ev == EZ_RESPONSE_BAD)
+                return -1;
+            if (ev == EZ_RESPONSE_DONE)
+                return pos == n ? 1 : 0;
+        } while (ev != EZ_RESPONSE_MORE || k > 0);
+    }
+    return ez_response_closed(rp) ? 1 : 0;
+}
+
+static void test_response_parser(void)
+{
+#define OK11 "HTTP/1.1 200 OK\r\n"
+#define PIECES OK11 "Transfer-Encoding: chunked\r\n\r\n"
+    static const struct {
+        const char *in;
+        int whole; /* 1, 0 or -1, as above */
+        const char *body;
+        bool keep;
+    } all[] = {
+        { OK11 "Content-Length: 5\r\n\r\nhello", 1, "hello", true },
+        { OK11 "content-length:5\r\nX:\r\nY: \t a b \t\r\n\r\nhello", 1, "hello", true },
+        { OK11 "Content-Length: 0\r\n\r\n", 1, "", true },
+        { OK11 "\r\nto the end", 1, "to the end", false },
+        { "HTTP/1.1 200\r\nContent-Length: 1\r\n\r\nx", 1, "x", true },
+        { "HTTP/1.1 200 \r\nContent-Length: 1\r\n\r\nx", 1, "x", true },
+        { "HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\nx", 1, "x", false },
+        { "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx", 1, "x", true },
+        { OK11 "Connection: x, Close\r\nContent-Length: 1\r\n\r\nx", 1, "x", false },
+        { "HTTP/1.1 204 No Content\r\n\r\n", 1, "", true },
+        { "HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n", 1, "", true },
+        { PIECES "3\r\nabc\r\n0A\r\n0123456789\r\n0\r\n\r\n", 1, "abc0123456789", true },
+        { PIECES "1;a;b=c;d=\"e\\\"f\"\r\nx\r\n0;z\r\nT: v\r\nU:\r\n\r\n", 1, "x", true },
+        { "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n" OK11 "Content-Length: 1\r\n\r\nx", 1, "x", true },
+        /* Cut short, or with something behind. */
+        { OK11 "Content-Length: 5\r\n\r\nhell", 0, NULL, false },
+        { OK11 "Content-Length: 5\r\n\r\nhello!", 0, NULL, false },
+        { OK11 "Content-Le", 0, NULL, false },
+        { PIECES "3\r\nabc\r\n", 0, NULL, false },
+        { PIECES "3\r\nabc\r\n0\r\n", 0, NULL, false },
+        { "HTTP/1.1 100 Continue\r\n\r\n", 0, NULL, false },
+        /* Refused. */
+        { "HTTP/1.1 200 OK\nContent-Length: 1\n\nx\r\n\r\n", -1, NULL, false },
+        { "HTTP/1.2 200 OK\r\n\r\n", -1, NULL, false },
+        { "HTTP/1.1 2000 OK\r\n\r\n", -1, NULL, false },
+        { "HTTP/1.1 099 OK\r\n\r\n", -1, NULL, false },
+        { "HTTP/1.1 200 O\001K\r\n\r\n", -1, NULL, false },
+        { OK11 "Content-Length: 1\r\nContent-Length: 1\r\n\r\nx", -1, NULL, false },
+        { OK11 "Content-Length: 1,1\r\n\r\nx", -1, NULL, false },
+        { OK11 "Content-Length:\r\n\r\nx", -1, NULL, false },
+        { OK11 "Content-Length: 1 \r\n\r\nx", -1, NULL, false },
+        { OK11 "Content-Length: 0x1\r\n\r\nx", -1, NULL, false },
+        { OK11 "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", -1, NULL, false },
+        { OK11 "Transfer-Encoding: chunked\t\r\n\r\n0\r\n\r\n", -1, NULL, false },
+        { OK11 "Transfer-Encoding: identity\r\n\r\n", -1, NULL, false },
+        { "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", -1, NULL, false },
+        { OK11 " folded: x\r\n\r\n", -1, NULL, false },
+        { OK11 "Name : x\r\n\r\n", -1, NULL, false },
+        { OK11 "X: a\rb\r\n\r\n", -1, NULL, false },
+        { PIECES "\r\n", -1, NULL, false },
+        { PIECES "g\r\n", -1, NULL, false },
+        { PIECES "1 \r\nx\r\n0\r\n\r\n", -1, NULL, false },
+        { PIECES "1\nx\r\n0\r\n\r\n", -1, NULL, false },
+        { PIECES "1\r\nxy\r\n0\r\n\r\n", -1, NULL, false },
+        { PIECES "1;\r\nx\r\n0\r\n\r\n", -1, NULL, false },
+        { PIECES "1;a=\"b\"c\r\nx\r\n0\r\n\r\n", -1, NULL, false },
+        { PIECES "10000000000000000\r\n", -1, NULL, false },
+        { PIECES "0\r\nContent-Length: 5\r\n\r\n", -1, NULL, false },
+        { PIECES "0\r\nno colon\r\n\r\n", -1, NULL, false },
+        { "HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n" OK11 "\r\n", -1, NULL, false },
+        { "HTTP/1.0 100 Continue\r\n\r\n" OK11 "\r\n", -1, NULL, false },
+    };
+#undef OK11
+#undef PIECES
+    ez_response_parser rp;
+    ez_buf body;
+    ez_response_init(&rp, 300);
+    ez_buf_init(&body, 4096);
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        size_t n = strlen(all[i].in);
+        for (size_t step = 1; step <= n; step++) { /* however it's split */
+            int got = read_response(all[i].in, n, step, false, &rp, &body);
+            bool ok = got == all[i].whole;
+            if (ok && got == 1)
+                ok = body.len == strlen(all[i].body) && (!body.len || memcmp(body.data, all[i].body, body.len) == 0) &&
+                     ez_response_reusable(&rp) == all[i].keep;
+            if (!ok)
+                fprintf(stderr, "  response %zu, %zu bytes at a time: %d %s\n", i, step, got, rp.why ? rp.why : "");
+            CHECK(ok);
+        }
+    }
+    /* An answer to HEAD ends with its headers. */
+    static const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+    CHECK(read_response(head, sizeof head - 1, 7, true, &rp, &body) == 1 && rp.length == 5 && ez_response_reusable(&rp));
+    /* Headers over the limit. */
+    char big[400];
+    int k = snprintf(big, sizeof big, "HTTP/1.1 200 OK\r\nX: %0300d\r\n\r\n", 1);
+    CHECK(read_response(big, (size_t)k, 50, false, &rp, &body) == -1);
+    ez_response_free(&rp);
+    ez_buf_free(&body);
+}
+
+static void test_proxy_setup(void)
+{
+    static const char *const good[] = { "http://127.0.0.1:5000", "http://app.internal", "http://app/", "http://[::1]:80",
+                                        "http://[::1]", "unix:/run/app.sock" };
+    static const char *const bad[] = { "https://app", "app:5000", "http://", "http://:80", "http://app:0", "http://app:70000",
+                                       "http://app:x", "http://app:", "http://app/path", "http://[::1", "http://[::1]x",
+                                       "http://a b", "http://u:p@app", "unix:app.sock", "unix:", "ftp://app", "" };
+    ez_app app = { .acme_fd = -1 };
+    ez_log_level = -1; /* each of these would say why */
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++)
+        CHECK(ez_proxy(&app, "/", good[i], NULL) == 0);
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(ez_proxy(&app, "/", bad[i], NULL) == -1);
+    CHECK(ez_proxy(&app, "x", good[0], NULL) == -1 && ez_proxy(&app, "/", NULL, NULL) == -1);
+    static const char *const headers[] = { "X-Forwarded-For", "x_forwarded_proto", "Host", "Connection", "Cookie", "a b", "" };
+    for (size_t i = 0; i < sizeof headers / sizeof headers[0]; i++)
+        CHECK(ez_proxy(&app, "/", good[0], &(ez_proxy_opts){ .user_header = headers[i] }) == -1);
+    CHECK(ez_proxy(&app, "/", good[0], &(ez_proxy_opts){ .timeout_ms = -1 }) == -1);
+    for (int i = 6; i < 16; i++)
+        CHECK(ez_proxy(&app, "/x", good[0], &(ez_proxy_opts){ .user_header = "X-Forwarded-User" }) == 0);
+    CHECK(ez_proxy(&app, "/x", good[0], NULL) == -1); /* one too many */
+    ez_log_level = EZ_LOG_INFO;
+    ez_app_free(&app);
+}
+
 int main(void)
 {
     printf("scanning with %s\n", ez_scan_simd());
@@ -1310,6 +1456,8 @@ int main(void)
     RUN(test_parse_header_name_bytes);
     RUN(test_scan_matches_plain_c);
     RUN(test_each_scan_version);
+    RUN(test_response_parser);
+    RUN(test_proxy_setup);
     RUN(test_query);
     RUN(test_router);
     RUN(test_static_paths);

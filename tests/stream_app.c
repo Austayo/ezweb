@@ -254,6 +254,12 @@ static int odd_page(ez_req *req, ez_res *res, void *ctx)
     case 7: /* an answer without a body */
         ez_res_status(res, 204);
         return start(req, res, &generated, j) ? 0 : -1;
+    case 8: { /* a length for HEAD, and no pieces: there's nothing to send them for */
+        job *none = j;
+        none->n = 12345;
+        ez_stream_end(start(req, res, &pushed, none));
+        return 0;
+    }
     default: return -1;
     }
 }
