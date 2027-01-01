@@ -359,7 +359,8 @@ static void test_publish_across_workers(void)
 {
     /* Get chat connections on two different workers. The kernel tends to hand new connections to
      * the same idle worker, so connect plainly on even tries (that reaches the favoured worker)
-     * and while a slow request blocks it on odd ones (that reaches the other). */
+     * and while a slow request blocks it on odd ones (that reaches the other). Each after a pause: a
+     * worker that's still busy with the last connection doesn't get the next. */
     client chat[8], hold;
     int pids[8], n = 0;
     CHECK(ws_open(&chat[0], "/chat", NULL) == 101);
@@ -367,6 +368,7 @@ static void test_publish_across_workers(void)
     bool two = false;
     for (int tries = 0; tries < 6 && !two && n < 8; tries++) {
         bool held = tries % 2 == 1;
+        sleep_ms(50);
         if (held) {
             CHECK(client_open(&hold) && client_send(&hold, "GET /hold?ms=400 HTTP/1.1\r\nHost: l\r\n\r\n"));
             sleep_ms(50);

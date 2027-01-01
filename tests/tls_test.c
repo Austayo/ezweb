@@ -1009,38 +1009,31 @@ static void test_redirect(void)
 static void resume_across_workers(const copts *o)
 {
     SSL_CTX *ctx = client_ctx(o);
-    tconn t;
-    CHECK(tls_open(&t, ctx, NULL));
-    int pid0 = hello_pid(&t);
-    SSL_SESSION *sess = SSL_get1_session(t.ssl);
+    tconn first, t;
+    CHECK(tls_open(&first, ctx, NULL));
+    int pid0 = hello_pid(&first);
+    SSL_SESSION *sess = SSL_get1_session(first.ssl);
     CHECK(pid0 > 0 && sess && SSL_SESSION_is_resumable(sess));
-    tls_close(&t);
 
-    /* As in ws_test.c: alternate plain tries with ones where a slow request holds the worker the
-     * kernel favours, until a different worker has taken the ticket. */
+    /* The kernel chooses which worker gets a connection. So that it's another one that takes the ticket,
+     * the worker that gave it is kept busy meanwhile, over the connection that's known to be its own. */
     bool two = false;
     int tries = 0, resumed = 0;
-    for (; tries < 8 && !two; tries++) {
-        bool held = tries % 2 == 1;
-        tconn hold;
-        if (held) {
-            CHECK(tls_open(&hold, ctx, NULL) && tls_send_str(&hold, "GET /hold?ms=400 HTTP/1.1\r\nHost: l\r\n\r\n"));
-            sleep_ms(50);
-        }
+    for (; tries < 5 && !two; tries++) {
+        CHECK(tls_send_str(&first, "GET /hold?ms=400 HTTP/1.1\r\nHost: l\r\n\r\n"));
+        sleep_ms(50);
         CHECK(tls_open(&t, ctx, sess));
         resumed += SSL_session_reused(t.ssl) == 1;
         int pid = hello_pid(&t);
         two = pid > 0 && pid != pid0;
         tls_close(&t);
-        if (held) {
-            resp r;
-            client_read(&hold.c, &r, false);
-            resp_free(&r);
-            tls_close(&hold);
-        }
+        resp r;
+        CHECK(client_read(&first.c, &r, false) && r.body && atoi(r.body) == pid0);
+        resp_free(&r);
     }
     CHECK(two);
     CHECK(resumed == tries);
+    tls_close(&first);
     SSL_SESSION_free(sess);
     SSL_CTX_free(ctx);
 }
