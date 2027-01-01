@@ -296,7 +296,8 @@ static int bind_params(sq_conn *c, sqlite3_stmt *st, const ez_db_value *params, 
         const ez_db_value *v = &params[k - 1];
         int rc;
         switch (v->type) {
-        case EZ_DB_INT: rc = sqlite3_bind_int64(st, idx, v->i); break;
+        case EZ_DB_INT:
+        case EZ_DB_BOOL: rc = sqlite3_bind_int64(st, idx, v->i); break;
         case EZ_DB_FLOAT: rc = sqlite3_bind_double(st, idx, v->f); break;
         case EZ_DB_TEXT:
             rc = sqlite3_bind_text64(st, idx, v->s.ptr ? v->s.ptr : "", v->s.len, SQLITE_TRANSIENT,

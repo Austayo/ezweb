@@ -243,6 +243,22 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND EZ_BUILD_EXAMPLES)
   add_test(NAME pg COMMAND ez_pg_test $<TARGET_FILE:ez_pg_fake> $<TARGET_FILE:ez_pg_app>)
   set_tests_properties(pg PROPERTIES TIMEOUT 120)
 
+  # And against a real one, which the test starts for itself. Debian keeps the server out of PATH, in
+  # a folder for each version: the newest is used.
+  file(GLOB pg_dirs /usr/lib/postgresql/*/bin)
+  list(SORT pg_dirs COMPARE NATURAL ORDER DESCENDING)
+  find_program(EZ_POSTGRES postgres HINTS ${pg_dirs} DOC "PostgreSQL's server, for the pg_real test")
+  if(EZ_POSTGRES)
+    cmake_path(GET EZ_POSTGRES PARENT_PATH pg_bin)
+    add_executable(ez_pg_real_test tests/pg_real_test.c)
+    target_include_directories(ez_pg_real_test PRIVATE src)
+    target_link_libraries(ez_pg_real_test PRIVATE ez_pg ez_flags m)
+    add_test(NAME pg_real COMMAND ez_pg_real_test ${pg_bin} $<TARGET_FILE:ez_pg_app>)
+    set_tests_properties(pg_real PROPERTIES TIMEOUT 120)
+  else()
+    message(STATUS "PostgreSQL's server not found: skipping the pg_real test (apt install postgresql)")
+  endif()
+
   # Sessions, signing in, CSRF and rate limits, through a server with several workers.
   add_executable(ez_security_app tests/security_app.c)
   target_link_libraries(ez_security_app PRIVATE ez ez_flags)

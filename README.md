@@ -137,9 +137,10 @@ Optional software, each skipped (with a message) when it isn't installed:
 | `libsqlite3-dev`                | the `ez_sqlite` add-on, `ez_sqlc`, and their tests        |
 | `libsodium-dev`                 | the `ez_password` add-on (Argon2id) and its test          |
 | `libssl-dev`                    | the `ez_tls` add-on (HTTPS) and its test                  |
+| `postgresql`                    | the test of the `ez_pg` add-on against a real server      |
 | `pkg-config libllhttp-dev`      | the parser comparison fuzzer and the benchmark            |
 
-The PostgreSQL add-on needs nothing extra.
+The PostgreSQL add-on itself needs nothing extra.
 
 ## Running the example
 
@@ -249,7 +250,7 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
 ## Tests
 
-`ctest` runs fifteen suites (fewer when optional software is missing). The first three:
+`ctest` runs sixteen suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
   - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
@@ -286,7 +287,8 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 The others each start a real server where they can: **async** (the run modes), **db_unit** and
 **db** (the database layer with SQLite), **queries** and **sqlc** (generated query code, and
 `ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
-the protocol), **security** (sessions across workers, sign-in, CSRF, rate limits),
+the protocol), **pg_real** (the same add-on against a real PostgreSQL, which the test starts for
+itself in a temporary folder), **security** (sessions across workers, sign-in, CSRF, rate limits),
 **password**, **websocket** (a hand-written client: framing, errors, publishing across workers,
 shutdown), **tls** (an OpenSSL client: versions, ciphers, both key types, tickets across
 workers, reloads, redirects, and the key's absence from every worker's memory), **sandbox** (what a worker may and may not do) and **dev** (reloading and restarting).

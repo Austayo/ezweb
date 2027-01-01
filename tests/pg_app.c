@@ -1,6 +1,8 @@
-/* A test app for the Postgres driver, run against pg_fake. Used by pg_test.c.
+/* A test app for the Postgres driver, run against pg_fake by pg_test.c and against a real server by
+ * pg_real_test.c.
  *
- * Environment: PG_CONNINFO, and PG_MODE=coroutine for coroutine mode. */
+ * Environment: PG_CONNINFO, PG_MODE=coroutine for coroutine mode, and PG_REAL=1 for real SQL instead
+ * of pg_fake's commands. */
 #include <ez/db.h>
 #include <ez/pg.h>
 
@@ -9,6 +11,12 @@
 #include <string.h>
 
 static ez_db *db; /* 2 connections */
+static bool real;
+
+static void sleep_sql(char *out, size_t n, ez_str ms)
+{
+    snprintf(out, n, real ? "SELECT 'slept' FROM pg_sleep(%.*s / 1000.0)" : "SLEEP %.*s", (int)ms.len, ms.ptr);
+}
 
 static int fast_page(ez_req *req, ez_res *res, void *ctx)
 {
@@ -23,8 +31,8 @@ static int sleep_page(ez_req *req, ez_res *res, void *ctx)
     ez_str ms;
     if (!ez_req_query(req, "ms", &ms) || ms.len > 6)
         return ez_res_error(res, 400);
-    char sql[32];
-    snprintf(sql, sizeof sql, "SLEEP %.*s", (int)ms.len, ms.ptr);
+    char sql[64];
+    sleep_sql(sql, sizeof sql, ms);
     ez_rows *rows = ez_db_query(req, db, sql, NULL, 0);
     if (!rows) {
         ez_res_status(res, 503);
@@ -39,7 +47,7 @@ static int echo_page(ez_req *req, ez_res *res, void *ctx)
     ez_str v;
     if (!ez_req_query(req, "v", &v))
         return ez_res_error(res, 400);
-    ez_rows *rows = ez_db_query(req, db, "ECHO", (ez_db_value[]){ ez_db_str(v), ez_db_int(42) }, 2);
+    ez_rows *rows = ez_db_query(req, db, real ? "SELECT $1::text, $2" : "ECHO", (ez_db_value[]){ ez_db_str(v), ez_db_int(42) }, 2);
     if (!rows)
         return -1;
     ez_res_puts(res, "echo ");
@@ -51,13 +59,19 @@ static int echo_page(ez_req *req, ez_res *res, void *ctx)
 static int lost_tx_page(ez_req *req, ez_res *res, void *ctx)
 {
     (void)ctx;
+    static const char *const fake_sql[] = { "INSERT one", "FATAL", "INSERT two", "INSERT three" };
+    static const char *const real_sql[] = { "INSERT INTO notes (body) VALUES ('one')",
+                                            "SELECT pg_terminate_backend(pg_backend_pid())",
+                                            "INSERT INTO notes (body) VALUES ('two')",
+                                            "INSERT INTO notes (body) VALUES ('three')" };
+    const char *const *sql = real ? real_sql : fake_sql;
     int begun = ez_db_begin(req, db);
-    long long one = ez_db_exec(req, db, "INSERT one", NULL, 0), gone = ez_db_exec(req, db, "FATAL", NULL, 0),
-              two = ez_db_exec(req, db, "INSERT two", NULL, 0);
+    long long one = ez_db_exec(req, db, sql[0], NULL, 0), gone = ez_db_exec(req, db, sql[1], NULL, 0),
+              two = ez_db_exec(req, db, sql[2], NULL, 0);
     int done = ez_db_commit(req, db);
     /* Once it's been told so, the request can start again. */
     int again = ez_db_begin(req, db);
-    long long three = ez_db_exec(req, db, "INSERT three", NULL, 0);
+    long long three = ez_db_exec(req, db, sql[3], NULL, 0);
     return ez_res_printf(res, "%d %lld %lld %lld %d, %d %lld %d\n", begun, one, gone, two, done, again, three,
                          ez_db_commit(req, db));
 }
@@ -87,10 +101,10 @@ static int cb_sleep_page(ez_req *req, ez_res *res, void *ctx)
     if (!ez_req_query(req, "ms", &ms) || ms.len > 6)
         return ez_res_error(res, 400);
     later *l = ez_req_alloc(req, sizeof *l);
-    char *sql = ez_req_alloc(req, 32);
+    char *sql = ez_req_alloc(req, 64);
     if (!l || !sql)
         return -1;
-    snprintf(sql, 32, "SLEEP %.*s", (int)ms.len, ms.ptr);
+    sleep_sql(sql, 64, ms);
     l->res = res;
     l->defer = ez_res_defer(req);
     if (!l->defer || ez_db_query_cb(req, db, sql, NULL, 0, slept, l) != 0) {
@@ -108,6 +122,7 @@ static int setup(ez_app *app)
     if (!conninfo)
         return -1;
     bool coro = mode && strcmp(mode, "coroutine") == 0;
+    real = getenv("PG_REAL") != NULL;
     if (ez_set_run_mode(app, coro ? EZ_RUN_COROUTINE : EZ_RUN_INLINE, 0) != 0)
         return -1;
     db = ez_db_add(app, ez_pg_driver(), conninfo, 2);

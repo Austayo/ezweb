@@ -22,10 +22,11 @@
  *
  * Queries run without blocking the worker in coroutine mode and with callbacks: the driver works
  * the socket directly, with no extra threads. Parameters are $1, $2, ...; integers go as int8,
- * floats as float8, blobs as bytea, and text as "unknown", so Postgres reads it as whatever the
- * statement needs ("WHERE id = $1" with ez_db_text("42") works). Results come back as text and
- * are converted: integers, floats and booleans become numbers, bytea becomes a blob, everything
- * else (numeric, dates, json, uuid...) stays text. ez_rows_last_id() is always 0: use RETURNING.
+ * floats as float8, blobs as bytea, and text and booleans as "unknown", so Postgres reads them as
+ * whatever the statement needs ("WHERE id = $1" with ez_db_text("42") works). Results come back as
+ * text and are converted: integers, floats and booleans become numbers, bytea becomes a blob,
+ * everything else (numeric, dates, json, uuid...) stays text. ez_rows_last_id() is always 0: use
+ * RETURNING.
  *
  * A query that times out is cancelled on the server too, not just abandoned.
  */

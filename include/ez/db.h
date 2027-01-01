@@ -38,13 +38,14 @@ typedef struct ez_db ez_db;
 typedef struct ez_rows ez_rows;
 typedef struct ez_db_driver ez_db_driver;
 
-typedef enum ez_db_type { EZ_DB_NULL = 0, EZ_DB_INT, EZ_DB_FLOAT, EZ_DB_TEXT, EZ_DB_BLOB } ez_db_type;
+/* EZ_DB_BOOL is for parameters only: booleans in results are EZ_DB_INT, 1 or 0. */
+typedef enum ez_db_type { EZ_DB_NULL = 0, EZ_DB_INT, EZ_DB_FLOAT, EZ_DB_TEXT, EZ_DB_BLOB, EZ_DB_BOOL } ez_db_type;
 
 /* A parameter or a value in a result. */
 typedef struct ez_db_value {
     ez_db_type type;
     union {
-        long long i; /* EZ_DB_INT */
+        long long i; /* EZ_DB_INT, and EZ_DB_BOOL as 1 or 0 */
         double f;    /* EZ_DB_FLOAT */
         ez_str s;    /* EZ_DB_TEXT and EZ_DB_BLOB */
     };
@@ -54,7 +55,7 @@ static inline ez_db_value ez_db_null(void) { return (ez_db_value){ .type = EZ_DB
 static inline ez_db_value ez_db_int(long long v) { return (ez_db_value){ .type = EZ_DB_INT, .i = v }; }
 static inline ez_db_value ez_db_float(double v) { return (ez_db_value){ .type = EZ_DB_FLOAT, .f = v }; }
 static inline ez_db_value ez_db_str(ez_str v) { return (ez_db_value){ .type = EZ_DB_TEXT, .s = v }; }
-static inline ez_db_value ez_db_bool(bool v) { return ez_db_int(v ? 1 : 0); }
+static inline ez_db_value ez_db_bool(bool v) { return (ez_db_value){ .type = EZ_DB_BOOL, .i = v ? 1 : 0 }; }
 /* A NUL-terminated string; NULL gives SQL NULL. */
 static inline ez_db_value ez_db_text(const char *v)
 {

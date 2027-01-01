@@ -946,7 +946,9 @@ static int pg_start(void *conn, const char *sql, const ez_db_value *params, size
     pb_str(b, sql);
     pb_i16(b, (int)n);
     for (size_t i = 0; i < n; i++) {
-        int32_t oid = 0; /* text and NULL: "unknown", for the server to work out */
+        /* Text, booleans and NULL: "unknown", for the server to work out. A boolean goes as 1 or 0,
+         * which it reads as one where the statement wants one, and as a number where it wants that. */
+        int32_t oid = 0;
         if (params[i].type == EZ_DB_INT)
             oid = OID_INT8;
         else if (params[i].type == EZ_DB_FLOAT)
@@ -970,6 +972,7 @@ static int pg_start(void *conn, const char *sql, const ez_db_value *params, size
         int len;
         switch (v->type) {
         case EZ_DB_INT:
+        case EZ_DB_BOOL:
             len = snprintf(num, sizeof num, "%lld", v->i);
             pb_i32(b, len);
             pb_bytes(b, num, (size_t)len);
@@ -1198,6 +1201,11 @@ static int handle(pg_conn *c, char type, rd *r, ez_db_result *out)
     }
     case 'Z': /* ReadyForQuery */
         return 1;
+    case 'G': /* CopyInResponse */
+    case 'H': /* CopyOutResponse */
+    case 'W': /* CopyBothResponse */
+        snprintf(c->err, sizeof c->err, "COPY to or from the client isn't supported");
+        return -1;
     default:
         snprintf(c->err, sizeof c->err, "unexpected message '%c' from the server", type);
         return -1;
@@ -1339,6 +1347,15 @@ static int pg_script(void *conn, const char *sql, char *err, size_t errlen)
         }
         if (type == 'Z')
             return failed ? -1 : 0;
+        if (type == 'G') { /* COPY FROM STDIN: without an answer, the server would wait for ever */
+            at = pb_begin(&c->out, 'f');
+            pb_str(&c->out, "a script has no data to send");
+            pb_end(&c->out, at);
+            if (send_all(c, 0, err, errlen) != 0) {
+                c->broken = true;
+                return -1;
+            }
+        }
         if (type == 'E' && !failed) {
             bool fatal = false;
             error_text(&r, err, errlen, &fatal);
