@@ -282,6 +282,23 @@ static void test_head(void)
     client_close(&c);
 }
 
+/* The access log has the path, and no more than that there was a query. */
+static void test_log_without_queries(void)
+{
+    CHECK(get_status("/health?token=xyzzy") == 200);
+    sleep_ms(50);
+    FILE *f = fopen("itest-server.log", "r");
+    CHECK(f != NULL);
+    bool path = false, query = false;
+    for (char line[1024]; f && fgets(line, sizeof line, f);) {
+        path = path || strstr(line, "\"GET /health?\" 200");
+        query = query || strstr(line, "xyzzy");
+    }
+    if (f)
+        fclose(f);
+    CHECK(path && !query);
+}
+
 static void test_static(void)
 {
     resp r;
@@ -638,6 +655,7 @@ int main(int argc, char **argv)
     RUN(test_pipelining);
     RUN(test_head);
     RUN(test_static);
+    RUN(test_log_without_queries);
     RUN(test_post);
     RUN(test_limits);
     RUN(test_bad_requests);
