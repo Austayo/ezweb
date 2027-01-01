@@ -34,7 +34,8 @@ complete example app.
 - **Requests and responses**: form fields, cookies, per-request items for passing data from
   middleware to pages, redirects (`ez_res_redirect`), error responses (`ez_res_error`) through
   an app-wide status page, `Set-Cookie` with safe defaults (`HttpOnly`, `SameSite=Lax`), and
-  typed writers (`ez_res_out`).
+  typed writers (`ez_res_out`). Responses too big for memory, or that aren't all there yet, go in
+  pieces at the client's pace (`ez_res_stream`).
 - **Run modes**: handlers wait inline by default; in coroutine mode
   (`ez_set_run_mode(app, EZ_RUN_COROUTINE, 0)`) the same code pauses only the waiting request,
   with no `async`/`await`. Callback style (`ez_res_defer`, `ez_watch_fd`) works in both.
@@ -253,7 +254,7 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
 ## Tests
 
-`ctest` runs seventeen suites (fewer when optional software is missing). The first three:
+`ctest` runs eighteen suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
   - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
@@ -287,7 +288,8 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
   The server's log is left in `build/<preset>/itest-server.log`.
 
-The others each start a real server where they can: **async** (the run modes), **db_unit** and
+The others each start a real server where they can: **async** (the run modes), **stream**
+(responses in pieces, and clients that stall or vanish), **db_unit** and
 **db** (the database layer with SQLite), **queries** and **sqlc** (generated query code, and
 `ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
 the protocol), **pg_real** (the same add-on against a real PostgreSQL, which the test starts for

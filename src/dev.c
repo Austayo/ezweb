@@ -302,7 +302,7 @@ static int dev_middleware(ez_req *req, ez_res *res, ez_next *next, void *ctx)
 {
     (void)ctx;
     int rc = ez_call_next(next);
-    if (rc < 0 || res->failed || req->pipeline->deferred || !ez_status_has_body(res->status) || !is_html(res))
+    if (rc < 0 || res->failed || req->pipeline->deferred || res->stream || !ez_status_has_body(res->status) || !is_html(res))
         return rc;
     if (res->file_fd >= 0 && file_into_body(res) != 0)
         return rc;

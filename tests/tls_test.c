@@ -653,6 +653,37 @@ static bool ws_send(tconn *t, unsigned char op, const unsigned char *data, size_
     return ok;
 }
 
+/* Responses in pieces, in both versions: pieces don't line up with TLS records. */
+static void test_streams(void)
+{
+    const copts kinds[] = { { 0 }, { .max_version = TLS1_2_VERSION } };
+    for (int v = 0; v < 2; v++) {
+        SSL_CTX *ctx = client_ctx(&kinds[v]);
+        tconn t;
+        resp r;
+        CHECK(tls_open(&t, ctx, NULL));
+        static const long sizes[] = { 0, 1, 16384, 3000000, 20000000 };
+        for (int i = 0; i < 10; i++) {
+            char req[128];
+            snprintf(req, sizeof req, "GET /stream?n=%ld%s HTTP/1.1\r\nHost: localhost\r\n\r\n", sizes[i / 2],
+                     i % 2 ? "&known=1" : "");
+            CHECK(tls_send_str(&t, req) && (i % 2 ? client_read(&t.c, &r, false) : client_read_chunked(&t.c, &r)));
+            bool good = r.status == 200 && r.body_len == (size_t)sizes[i / 2];
+            for (size_t k = 0; good && k < r.body_len; k++)
+                good = r.body[k] == (char)('a' + k / 7 % 26);
+            CHECK(good);
+            resp_free(&r);
+        }
+        CHECK(hello_pid(&t) > 0); /* still the same connection, and in step */
+        /* One that's cut short isn't taken for whole. */
+        CHECK(tls_send_str(&t, "GET /stream?n=50000&cut=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        CHECK(!client_read_chunked(&t.c, &r) && r.status == 200 && r.body_len == 50000);
+        resp_free(&r);
+        tls_close(&t);
+        SSL_CTX_free(ctx);
+    }
+}
+
 static void test_websocket(void)
 {
     SSL_CTX *ctx = client_ctx(NULL);
@@ -1305,6 +1336,7 @@ int main(int argc, char **argv)
         RUN(test_tls12_and_alpn);
         RUN(test_keepalive_and_pipelining);
         RUN(test_bodies);
+        RUN(test_streams);
         RUN(test_websocket);
         RUN(test_not_tls);
         CHECK(stopped());

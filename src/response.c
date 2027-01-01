@@ -68,7 +68,7 @@ int ez_res_header(ez_res *res, const char *name, const char *value)
 
 int ez_res_write(ez_res *res, const void *data, size_t len)
 {
-    if (res->failed)
+    if (res->failed || res->stream)
         return -1;
     if (ez_buf_append(res->body, data, len) != 0) {
         res->failed = true;
@@ -84,7 +84,7 @@ int ez_res_puts(ez_res *res, const char *s)
 
 int ez_res_html(ez_res *res, const char *s, size_t len)
 {
-    if (res->failed)
+    if (res->failed || res->stream)
         return -1;
     if (ez_html_escape(res->body, s, len) != 0) {
         res->failed = true;
@@ -95,7 +95,7 @@ int ez_res_html(ez_res *res, const char *s, size_t len)
 
 int ez_res_printf(ez_res *res, const char *fmt, ...)
 {
-    if (res->failed)
+    if (res->failed || res->stream)
         return -1;
     va_list ap;
     va_start(ap, fmt);
@@ -128,6 +128,7 @@ void ez_res_reset_for_error(ez_res *res, int status)
             res->has_content_type = true;
     res->failed = false;
     res->upgrade = false;
+    res->stream = false;
     res->status = status;
     res->error_page = status >= 400;
     ez_buf_reset(res->body);
@@ -157,6 +158,7 @@ int ez_res_redirect(ez_res *res, int status, const char *location)
     res->status = status;
     res->failed = false;
     res->upgrade = false;
+    res->stream = false;
     res->error_page = false;
     res->finished = true;
     ez_buf_reset(res->body);
@@ -286,8 +288,13 @@ int ez_res_serialize_head(const ez_res *res, ez_buf *out, bool keep_alive, unsig
     rc |= ez_buf_printf(out, "HTTP/1.1 %d %s\r\nDate: %s\r\n", res->status,
                         ez_status_reason(res->status), date);
     if (ez_status_has_body(res->status)) {
-        long long body_len = res->file_fd >= 0 ? (long long)res->file_size : (long long)res->body->len;
-        rc |= ez_buf_printf(out, "Content-Length: %lld\r\n", body_len);
+        long long body_len = res->stream        ? res->stream_length
+                             : res->file_fd >= 0 ? (long long)res->file_size
+                                                 : (long long)res->body->len;
+        if (body_len >= 0)
+            rc |= ez_buf_printf(out, "Content-Length: %lld\r\n", body_len);
+        else if (http_minor >= 1) /* an HTTP/1.0 client reads until the connection closes */
+            rc |= ez_buf_puts(out, "Transfer-Encoding: chunked\r\n");
         if (!res->has_content_type)
             rc |= ez_buf_puts(out, "Content-Type: text/plain; charset=utf-8\r\n");
     }

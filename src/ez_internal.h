@@ -253,6 +253,8 @@ struct ez_res {
     bool error_page; /* the body is a standard error page the status page handler may replace */
     size_t nkeep;    /* headers set by middleware before the handler ran; errors keep these */
     bool upgrade;    /* a 101 switching the connection to WebSocket (ez_ws_accept) */
+    bool stream;     /* the body follows in pieces (ez_res_stream) */
+    long long stream_length; /* how long it will be, or -1 */
     bool https;      /* answering a request that came over HTTPS: cookies get Secure */
     ez_arena *arena;
 };

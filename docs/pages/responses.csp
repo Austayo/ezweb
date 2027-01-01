@@ -40,6 +40,42 @@ ez_res_header(res, "Cache-Control", "no-store");</code></pre>
 <p><code>ez_res_out</code> and <code>ez_res_raw</code> are C11 <code>_Generic</code> macros. They write integers in decimal, <code>bool</code> as <code>true</code> or <code>false</code>, and floating point with <code>%g</code>; a <code>NULL</code> string writes nothing. Each type also has its own function (<code>ez_res_out_ll</code>, <code>ez_res_out_str</code> and so on; see the <a href="/api#typed">API reference</a>), which is what C++ code has to use.</p>
 <p>The body is limited to 16 MiB. A write that would pass the limit returns -1, and the server sends 500 and logs it. Large files belong in a <a href="/static">static directory</a>, which streams them from disk.</p>
 
+<h2 id="stream">Sending it in pieces</h2>
+<p>An ordinary response is built in memory and can be up to 16 MiB. For one that's bigger, or that isn't all there yet (an export, live updates), the handler sets the status and headers, calls <code>ez_res_stream()</code> and returns, and the pieces follow:</p>
+<pre><code><span class="k">typedef struct</span> { <span class="k">long</span> i, n; } counter;
+
+<span class="k">static void</span> more(ez_stream *out, <span class="k">void</span> *ctx)
+{
+    counter *c = ctx;
+    <span class="k">while</span> (c-&gt;i &lt; c-&gt;n) {
+        <span class="k">char</span> line[32];
+        <span class="k">int</span> len = snprintf(line, <span class="k">sizeof</span> line, "%ld\n", c-&gt;i++);
+        <span class="k">if</span> (ez_stream_write(out, line, (size_t)len) != 0)
+            <span class="k">return</span>;                  <span class="c">/* enough for now: called again when it has gone */</span>
+    }
+    ez_stream_end(out);
+}
+<span class="k">static const</span> ez_stream_events counting = { .ready = more };
+
+<span class="k">static int</span> count_page(ez_req *req, ez_res *res, <span class="k">void</span> *ctx)
+{
+    counter *c = ez_req_alloc(req, <span class="k">sizeof</span> *c);
+    <span class="k">if</span> (!c)
+        <span class="k">return</span> -1;
+    *c = (counter){ 0, 50000000 };
+    <span class="k">return</span> ez_res_stream(req, res, -1, &amp;counting, c) ? 0 : -1;
+}</code></pre>
+<ul>
+  <li><strong>The length</strong> is the third argument, or <code>-1</code> when it isn't known. Then the body goes in chunks, and to an HTTP/1.0 client until the connection closes.</li>
+  <li><strong><code>ready()</code></strong> is called once the headers have gone, and again each time there's room after an <code>ez_stream_write()</code> that returned 1. A slow client slows down its own stream and nothing else. It runs like a handler: in coroutine mode it may wait, for a database say, and only its own request waits; inline, waiting holds up the worker.</li>
+  <li><strong>From elsewhere:</strong> pieces can be written from anywhere in the same worker, such as an <a href="/run-modes#callbacks"><code>ez_watch_fd()</code></a> callback. Each goes out straight away, which is what <code>text/event-stream</code> needs. Leave out <code>ready</code> then.</li>
+  <li><strong><code>close()</code></strong> is called once for every stream, whichever way it ends, and says whether all of it was sent. Clean up there. The request, and memory from <code>ez_req_alloc()</code>, last until it returns.</li>
+  <li><strong>When it goes wrong part way,</strong> the status has long been sent. <code>ez_stream_abort()</code> closes the connection so that the client can tell it didn't get everything.</li>
+  <li>A client that takes nothing for 30 seconds while there's something to send is cut off, and one that hangs up ends its stream at once. A stream with nothing to send can stay open for as long as you like.</li>
+  <li>When the server stops or restarts, streams get <code>--drain-timeout</code> to finish, then they're cut. Browsers reconnect an <code>EventSource</code> by themselves.</li>
+</ul>
+<p>A query's rows are all in memory, so read a big table a part at a time in <code>ready()</code> (<code>WHERE id &gt; $1 ORDER BY id LIMIT 1000</code>), with <code>NULL</code> for the request and <code>ez_rows_free()</code> after each part; otherwise they all count towards the request's memory.</p>
+
 <h2 id="json">JSON</h2>
 <p>There's no JSON writer built in. For small responses, writing it directly is fine as long as every string is escaped for JSON, which is not the same as HTML escaping:</p>
 <pre><code>ez_res_header(res, "Content-Type", "application/json");

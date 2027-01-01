@@ -177,6 +177,18 @@
   <dd>Sends the deferred response, or 500 when <code>rc</code> is negative. Must be called exactly once.</dd>
 </dl>
 
+<h2 id="stream">Responses in pieces</h2>
+<dl>
+  <dt><code>ez_stream *ez_res_stream(ez_req *req, ez_res *res, long long length, const ez_stream_events *events, void *ctx);</code></dt>
+  <dd>Makes the response a stream of <code>length</code> bytes, or of any length when it's <code>-1</code>. It replaces what was written to the body before, and <code>ez_res_write()</code> and the like fail afterwards. <code>NULL</code> outside a worker, or when the response already is a stream, a file or a WebSocket. See <a href="/responses#stream">Responses</a>.</dd>
+  <dt><code>void (*ready)(ez_stream *stream, void *ctx);</code> <code>void (*close)(ez_stream *stream, bool complete, void *ctx);</code></dt>
+  <dd>In <code>ez_stream_events</code>; either may be <code>NULL</code>. <code>ready</code>: there's room for more; in coroutine mode it may wait. <code>close</code>: the stream is over, and <code>complete</code> says whether all of it was sent; called exactly once for every stream, and mustn't wait.</dd>
+  <dt><code>int ez_stream_write(ez_stream *stream, const void *data, size_t len);</code></dt>
+  <dd>Queues a piece, without ever waiting. 0; or 1 when that's enough until <code>ready</code> is called; or -1, taking nothing, when the stream is over, the piece goes past the length given, or 16 MiB are queued.</dd>
+  <dt><code>void ez_stream_end(ez_stream *stream);</code> <code>void ez_stream_abort(ez_stream *stream);</code></dt>
+  <dd>That was all; or something went wrong, and the client should know it didn't get everything. Ending short of the length given counts as the second.</dd>
+</dl>
+
 <h2 id="views">Views</h2>
 <p>Generated page code calls these; a hand-written handler can too, to render a page body and layout of its own.</p>
 <dl class="terms">
