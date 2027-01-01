@@ -163,7 +163,7 @@ kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4p
 table { border-collapse: collapse; width: 100%; font-size: 15px; display: block; overflow-x: auto; }
 th, td { text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 th { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); border-bottom-width: 2px; white-space: nowrap; }
-td code { white-space: normal; }
+td code { white-space: normal; overflow-wrap: break-word; } /* not inside a name: the table scrolls instead */
 th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* Status banners and labels */
