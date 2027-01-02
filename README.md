@@ -7,18 +7,18 @@ working name.
 ezweb is **source-available** under the Apache License 2.0 with the Commons Clause: you may use,
 change and share it, but not sell it. See [Licence](#licence).
 
-Status: milestones 1 to 4 are done, and most of 5 and 6. Built: the HTTP server core, Razor-style
-pages compiled to C, three run modes (inline, coroutines, callbacks), databases (SQLite and
-PostgreSQL add-ons, typed queries, migrations), sessions, sign-in, CSRF, rate limits, Argon2id
-passwords, HTTPS with the private key in a process of its own, WebSockets, sandboxed workers,
-a dev mode that reloads the browser, and a reverse proxy for moving an existing app across one page at
-a time. Still to come: WebAssembly extensions and the ASP.NET Core benchmark (see the roadmap below).
+Nearly everything planned is built: pages, databases, sign-in, HTTPS, WebSockets and a reverse proxy
+for moving an existing app across one page at a time. Still to come are WebAssembly extensions and a
+benchmark against ASP.NET Core (see the [roadmap](#roadmap)). Every change is built and tested on
+x86-64 and 64-bit Arm.
 
 The full documentation is in [docs/](docs), a site that is itself an ezweb app: build and run
 it to read it (see [docs/README.md](docs/README.md)). [examples/demo](examples/demo) is a
 complete example app.
 
-## What works now
+## What it does
+
+For your app:
 
 - **Pages** (`.csp` files): HTML with C in it, in the style of ASP.NET Razor pages, compiled to
   C by `ez_cspc` at build time, so the whole site is one native program.
@@ -28,14 +28,25 @@ complete example app.
     errors.
   - Mistakes are build errors with `file:line:column`, and the generated C carries `#line`
     directives, so C compiler errors point at the `.csp` file too.
-- **Middleware** (`ez_use`, `ez_call_next`) in the style of ASP.NET Core's `app.Use`. Headers
-  set before calling the next step survive error responses, so security headers appear on
-  error pages too.
+- **Routing** by method and pattern:
+  - `/jobs/:id` captures a parameter, which arrives already percent-decoded.
+  - `/files/*rest` captures the rest of the path.
+  - Wrong methods get `405` with an `Allow` header.
+  - HEAD uses the GET route when there's no HEAD route.
 - **Requests and responses**: form fields, cookies, per-request items for passing data from
   middleware to pages, redirects (`ez_res_redirect`), error responses (`ez_res_error`) through
   an app-wide status page, `Set-Cookie` with safe defaults (`HttpOnly`, `SameSite=Lax`), and
   typed writers (`ez_res_out`). Responses too big for memory, or that aren't all there yet, go in
   pieces at the client's pace (`ez_res_stream`).
+- **Middleware** (`ez_use`, `ez_call_next`) in the style of ASP.NET Core's `app.Use`. Headers
+  set before calling the next step survive error responses, so security headers appear on
+  error pages too.
+- **Static files**
+  - Sent with `sendfile`, with `ETag` and `304 Not Modified`.
+  - A directory URL redirects to its trailing-slash form, which then serves `index.html`.
+  - Dotfiles, `..` and encoded tricks like `%2e%2e` or `%2f` are refused. Files are opened
+    with `openat2(RESOLVE_BENEATH)`, so the kernel also refuses any symlink that leads outside
+    the directory.
 - **Run modes**: handlers wait inline by default; in coroutine mode
   (`ez_set_run_mode(app, EZ_RUN_COROUTINE, 0)`) the same code pauses only the waiting request,
   with no `async`/`await`. Callback style (`ez_res_defer`, `ez_watch_fd`) works in both.
@@ -43,19 +54,16 @@ complete example app.
   timeout, and the same code in every run mode. Drivers are add-on libraries:
   - `ez_sqlite`: SQLite in WAL mode, with each connection on its own thread in coroutine mode;
   - `ez_pg`: PostgreSQL over its wire protocol, with no libpq and no threads; SCRAM logins, and
-    `postgres://` addresses.
-    `ez_pg_tls` adds TLS, for a database on another machine: the server's certificate is checked
-    unless you say otherwise, and channel binding ties the login to it.
-  - `ez_sqlc` turns named queries in `.sql` files into typed C functions, checked against the
-    schema at build time.
+    `postgres://` addresses;
+  - `ez_pg_tls`: TLS for that, with a database on another machine. The server's certificate is
+    checked unless you say otherwise, and channel binding ties the login to it.
+
+  `ez_sqlc` turns named queries in `.sql` files into typed C functions, checked against the
+  schema at build time.
 - **Security** (`<ez/security.h>`): sessions shared by every worker, sign-in and roles,
   `ez_protect` for paths, CSRF tokens and same-site checks, rate limits per client or per key,
   and `--trust-proxy`. The `ez_password` add-on hashes with Argon2id (libsodium) on a thread of
   its own.
-- **Reverse proxy** (`<ez/proxy.h>`): requests ezweb has no route for go to an app behind it, so that
-  one can move across a page at a time. Answers of any size at the visitor's pace, connections used
-  again, forms never sent twice, WebSockets passed through, and a strict response parser of its own,
-  fuzzed against llhttp.
 - **HTTPS** (the `ez_tls` add-on, OpenSSL 3): TLS 1.2 and 1.3 with AEAD ciphers only. The
   private key stays in a small sandboxed process that signs handshakes for the workers, so a
   bug in a worker can't leak it. AES-GCM comes first on processors with AES instructions,
@@ -64,11 +72,14 @@ complete example app.
   challenges for certbot, HSTS, `Secure` cookies, and kernel TLS where the module is loaded.
 - **WebSockets** (`<ez/websocket.h>`): RFC 6455, with topics that reach clients on every worker
   through shared memory, origin checks, and callbacks that may wait in coroutine mode.
-- **Sandboxed workers** (`ez_sandbox`): a seccomp filter (no `execve`, no new processes, no
-  `ptrace`, mounts or namespaces) and Landlock limiting files to what the app allows.
+- **Reverse proxy** (`<ez/proxy.h>`): requests ezweb has no route for go to an app behind it, so that
+  one can move across a page at a time. Answers of any size go through at the visitor's pace, and so
+  do WebSockets; a form is never sent twice; and who's signed in can be passed on in a header.
 - **Dev mode** (`--dev`): the server restarts in place when the program is rebuilt, keeping the
   port open, and pages in the browser reload themselves; static file changes reload them
   straight away.
+
+Underneath:
 
 - **Processes**
   - A master process starts one worker per CPU core. All workers share the listening socket, so
@@ -77,56 +88,54 @@ complete example app.
   - `SIGHUP` restarts the workers one generation at a time without dropping requests.
   - `SIGTERM` or `SIGINT` stop the server gracefully: requests already in progress are allowed
     to finish.
+- **Sandboxed workers** (`ez_sandbox`): a seccomp filter (no `execve`, no new processes, no
+  `ptrace`, mounts or namespaces) and Landlock limiting files to what the app allows.
 - **HTTP/1.1**
   - Keep-alive and pipelining.
   - Bodies with `Content-Length` or chunked encoding, and `Expect: 100-continue`.
   - HEAD requests, and HTTP/1.0 clients.
-- **Routing** by method and pattern:
-  - `/jobs/:id` captures a parameter, which arrives already percent-decoded.
-  - `/files/*rest` captures the rest of the path.
-  - Wrong methods get `405` with an `Allow` header.
-  - HEAD uses the GET route when there's no HEAD route.
-- **Static files**
-  - Sent with `sendfile`, with `ETag` and `304 Not Modified`.
-  - A directory URL redirects to its trailing-slash form, which then serves `index.html`.
-  - Dotfiles, `..` and encoded tricks like `%2e%2e` or `%2f` are refused. Files are opened
-    with `openat2(RESOLVE_BENEATH)`, so the kernel also refuses any symlink that leads outside
-    the directory.
 - **Hard limits on everything**:
   - header size, header count, body size, response size and per-request memory;
   - connections per worker;
   - time allowed for headers, body, idle keep-alive, writes and shutdown.
 
   A slow client ("slowloris") is cut off after the header timeout, no matter how slowly it
-  dribbles bytes.
+  dribbles bytes. One that stops taking what it's being sent is cut off after the write timeout,
+  and the kernel checks on quiet connections, in case the other end has lost its network.
 - **Safe defaults**
   - Response header values containing line breaks are refused, which blocks header injection.
-  - Requests with both `Content-Length` and `Transfer-Encoding`, or with two different
-    `Content-Length`s, are rejected (request smuggling).
-  - Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
-    `Referrer-Policy: same-origin`.
+  - Requests with both `Content-Length` and `Transfer-Encoding`, or more than one of either, are
+    refused (request smuggling).
+  - Every response of yours carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
+    `Referrer-Policy: same-origin`. Those of an app behind the proxy keep their own headers.
   - `--user` drops root after binding the port.
 - **Logging**: one access-log line per request, with control characters stripped so log lines
   can't be forged.
 
-The core has no third-party dependencies; add-ons that wrap other software (SQLite, libsodium,
-OpenSSL) are separate libraries, built only when that software is installed. Its HTTP parser is its own: it reads RFC 9112 strictly
-and refuses anything another server or proxy might read differently, which is how request
-smuggling works. It checks the longest parts of each request 16 or 32 bytes at a time, with
-SSE2 or AVX2 on x86-64 and NEON on 64-bit Arm, and is fuzzed side by side against
-[llhttp](https://github.com/nodejs/llhttp), the parser used by Node.js.
+The core has no third-party dependencies. Add-ons that wrap other software (SQLite, libsodium,
+OpenSSL) are separate libraries, built only when that software is installed.
+
+Its HTTP parser is its own. It reads RFC 9112 strictly and refuses anything another server or proxy
+might read differently, which is how request smuggling works. Requests that arrive whole, as nearly
+all do, are split in one pass with AVX2 or SSE2 on x86-64 and NEON on 64-bit Arm. It's fuzzed side by
+side against [llhttp](https://github.com/nodejs/llhttp), the parser used by Node.js, and was two to
+three times as fast on typical requests on the machine it was measured on
+([figures](#fuzzing-and-benchmark)).
 
 ## Building
 
-The framework targets Linux. On Windows, build it in WSL. These instructions were tested on
-Debian 13 under WSL2, with GCC 14 and Clang 19.
+The framework targets Linux. On Windows, build it in WSL. It's tested on Debian 13 with GCC 14 and
+Clang 19, and Ubuntu 24.04 with GCC 13 and Clang 18 works too.
 
 ```sh
 sudo apt install build-essential cmake ninja-build clang
 git clone https://github.com/Austayo/ezweb.git
 cd ezweb
 cmake --preset debug && cmake --build --preset debug && ctest --preset debug
+cmake --preset release && cmake --build --preset release
 ```
+
+The first build, with the sanitizers, is for developing and testing, and the second is the one to run.
 
 | Preset    | What it's for                                                                   |
 |-----------|---------------------------------------------------------------------------------|
@@ -146,7 +155,7 @@ Optional software, each skipped (with a message) when it isn't installed:
 | `libsodium-dev`                 | the `ez_password` add-on (Argon2id) and its test          |
 | `libssl-dev`                    | the `ez_tls` (HTTPS) and `ez_pg_tls` add-ons, their tests |
 | `postgresql`                    | the tests of `ez_pg` and `ez_pg_tls` with a real server   |
-| `pkg-config libllhttp-dev`      | the parser comparison fuzzer and the benchmark            |
+| `pkg-config libllhttp-dev`      | the comparisons with llhttp: fuzzing and the benchmark    |
 
 The PostgreSQL add-on itself needs nothing extra.
 
@@ -169,6 +178,8 @@ most:
       --request-memory N      memory one request may use, query results included
       --header-timeout MS     time allowed to send a request's headers (default 10000)
       --trust-proxy           behind a reverse proxy on this machine
+      --tls-cert FILE         serve HTTPS with this certificate chain (needs the ez_tls add-on)
+      --tls-key FILE          the certificate's private key
       --dev                   restart on rebuild, reload pages in the browser
       --no-sandbox            run workers without the sandbox the app asked for
   -q, --quiet                 no access log
@@ -181,10 +192,11 @@ Restart the workers with `kill -HUP <master pid>` and stop the server with `kill
 
 ## The demo app
 
-[`examples/demo`](examples/demo) is a fuller example: Bluegum Hardware, a made-up hardware shop that uses
-every feature in one small app (search, filters and paging, forms with validation, cookies and a
-one-time message, a nested layout, partials, middleware, a JSON handler, error pages). Its smoke
-test drives all of it over HTTP. See [examples/demo/README.md](examples/demo/README.md).
+[`examples/demo`](examples/demo) is a fuller example: Bluegum Hardware, a made-up hardware shop, which
+shows pages and everything around them in one small app (search, filters and paging, forms with
+validation, cookies and a one-time message, a nested layout, partials, middleware, a JSON handler,
+error pages). Its smoke test drives all of it over HTTP. See
+[examples/demo/README.md](examples/demo/README.md).
 
 ## Writing an app
 
@@ -193,6 +205,7 @@ test drives all of it over HTTP. See [examples/demo/README.md](examples/demo/REA
 
 static int hello(ez_req *req, ez_res *res, void *ctx)
 {
+    (void)ctx;                              /* the last argument of ez_route(): not used here */
     ez_str name = EZ_LIT("stranger");
     ez_req_param(req, "name", &name);
     ez_res_header(res, "Content-Type", "text/html; charset=utf-8");
@@ -244,9 +257,30 @@ ez_add_pages(myapp BASE pages REGISTER app_pages_register PAGES ${PAGES})
 `setup` then calls `app_pages_register(app, NULL)`, which adds a route for every page. When
 cross-compiling, build `ez_cspc` for the build machine first and pass `-DEZ_CSPC=/path/to/ez_cspc`.
 
-The core API is in [include/ez/ez.h](include/ez/ez.h), with databases, security, WebSockets
-and the sandbox in the other headers in [include/ez](include/ez), and the add-ons' headers in
-[addons](addons). How memory works:
+### Moving an existing app
+
+To move a web app to ezweb one page at a time, put ezweb in front of it. What has a route is ezweb's,
+and everything else still comes from the old app:
+
+```c
+#include <ez/proxy.h>
+
+static int setup(ez_app *app)
+{
+    if (ez_route(app, EZ_GET, "/jobs", jobs_page, NULL) != 0)   /* moved already */
+        return -1;
+    return ez_proxy(app, "/", "http://127.0.0.1:5000", NULL);   /* the rest */
+}
+```
+
+The docs' Reverse proxy page ([docs/pages/proxy.csp](docs/pages/proxy.csp)) has what the old app gets to
+see, and what to take care of.
+
+### Where things are
+
+The core API is in [include/ez/ez.h](include/ez/ez.h), with databases, security, WebSockets,
+the proxy and the sandbox in the other headers in [include/ez](include/ez), and the add-ons' headers
+in [addons](addons). How memory works:
 
 - Everything about a request is valid until its handler returns.
 - `ez_req_alloc` gives the handler memory that is freed automatically when the request ends.
@@ -261,7 +295,8 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 `ctest` runs twenty suites (fewer when optional software is missing). The first three:
 
 - **Unit tests** ([tests/unit.c](tests/unit.c)) cover:
-  - the parser, with every request fed in every possible split, and RFC 9112 read strictly:
+  - the parser, with requests whole and in every possible split, which have to come to the same, and
+    RFC 9112 read strictly:
     bare CR or LF, folded headers, conflicting or malformed `Content-Length` and
     `Transfer-Encoding`, chunk-size and chunk-extension tricks;
   - the SSE2, AVX2 and NEON scanning, checked against plain C for every byte value at every
@@ -292,48 +327,53 @@ and the sandbox in the other headers in [include/ez](include/ez), and the add-on
 
   The server's log is left in `build/<preset>/itest-server.log`.
 
-The others each start a real server where they can: **async** (the run modes), **stream**
-(responses in pieces, and clients that stall or vanish), **proxy** (the reverse proxy, with an app
-behind it that does all it shouldn't), **proxy_ws** (the websocket suite through it), **db_unit** and
-**db** (the database layer with SQLite), **queries** and **sqlc** (generated query code, and
-`ez_sqlc`'s error messages), **pg** (the Postgres add-on against a stand-in server that speaks
-the protocol), **pg_real** (the same add-on against a real PostgreSQL, which the test starts for
-itself in a temporary folder), **pg_tls** (Postgres over TLS, with someone in between who listens
-in or plays the server), **security** (sessions across workers, sign-in, CSRF, rate limits),
-**password**, **websocket** (a hand-written client: framing, errors, publishing across workers,
-shutdown), **tls** (an OpenSSL client: versions, ciphers, both key types, tickets across
-workers, reloads, redirects, and the key's absence from every worker's memory), **sandbox** (what a worker may and may not do) and **dev** (reloading and restarting).
+The others, most of which start a real server:
 
-Fuzzing ([fuzz/fuzz_http.c](fuzz/fuzz_http.c)):
+| Suite                     | What it tests                                                                    |
+|---------------------------|----------------------------------------------------------------------------------|
+| `async`, `stream`         | the run modes; responses in pieces, and clients that stall or vanish             |
+| `proxy`, `proxy_ws`       | the reverse proxy, with an app behind it that does all it shouldn't; and the whole `websocket` suite through it |
+| `db_unit`, `db`           | the database layer with SQLite                                                   |
+| `queries`, `sqlc`         | generated query code, and `ez_sqlc`'s error messages                             |
+| `pg`, `pg_real`, `pg_tls` | the PostgreSQL add-on: against a stand-in server; against a real one, which the test starts for itself; and over TLS, with someone in between who listens in or plays the server |
+| `security`, `password`    | sessions across workers, sign-in, CSRF, rate limits; password hashing            |
+| `websocket`               | a hand-written client: framing, errors, publishing across workers, shutdown      |
+| `tls`                     | an OpenSSL client: versions, ciphers, both key types, tickets across workers, reloads, redirects, and the key's absence from every worker's memory |
+| `sandbox`                 | what a worker may and may not do                                                 |
+| `dev`                     | reloading and restarting                                                         |
+
+### Fuzzing and benchmark
 
 ```sh
 cmake --preset fuzz && cmake --build --preset fuzz
 build/fuzz/fuzz_http -max_total_time=600 fuzz/corpus-run fuzz/corpus
 ```
 
-The harness feeds arbitrary bytes, split into arbitrary reads, through the parser, path
-splitting, routing, query, form and cookie reading, static path checks and response headers. It checks invariants along the way,
-such as:
+- [fuzz_http](fuzz/fuzz_http.c) feeds arbitrary bytes through the parser, path splitting, routing,
+  query, form and cookie reading, static path checks and response headers. It checks that a request
+  comes to the same whole and in pieces, that a static path never contains `..` or a dotfile, that a
+  response never contains a bare CR or LF, and more.
+- [fuzz_diff](fuzz/fuzz_diff.c) gives the same bytes to ezweb's parser and llhttp. Every request ezweb
+  accepts, llhttp must also accept, ending at the same byte, with the same method, target, headers and
+  body. ezweb may refuse more than llhttp does, never less.
+- [fuzz_response](fuzz/fuzz_response.c) does both for the parser that reads the answers of an app behind
+  the proxy.
+- [fuzz_ws](fuzz/fuzz_ws.c) is for the WebSocket frame reader: the frames it sends back, and its UTF-8
+  check.
 
-- a static path never contains `..` or a dotfile;
-- a response never contains a bare CR or LF.
+The benchmark, `build/release/ez_bench` ([bench/parser_bench.c](bench/parser_bench.c)), times the parsers
+against llhttp with each kind of SIMD, and HTML escaping. In nanoseconds per request, on a 2.3 GHz Xeon:
 
-[fuzz/fuzz_ws.c](fuzz/fuzz_ws.c) does the same for the WebSocket frame reader, checking the
-frames it sends back and its UTF-8 check.
+| Request         | Bytes | llhttp | ezweb, AVX2 |
+|-----------------|------:|-------:|------------:|
+| curl GET        |    78 |    233 |         101 |
+| browser GET     |   770 |    998 |         336 |
+| form POST       |   324 |    381 |         164 |
+| chunked POST    |   161 |    277 |         155 |
+| 4 KB of cookies | 4,220 |  1,730 |         247 |
 
-Differential fuzzing ([fuzz/fuzz_diff.c](fuzz/fuzz_diff.c)) runs ezweb's parser and llhttp
-on the same bytes. Every request ezweb accepts, llhttp must also accept, ending at the same byte,
-with the same method, target, headers and body. ezweb may refuse more than llhttp does, never
-less:
-
-```sh
-build/fuzz/fuzz_diff -max_total_time=600 fuzz/corpus-diff fuzz/corpus
-```
-
-The benchmark ([bench/parser_bench.c](bench/parser_bench.c)) times the parser with each scan
-version against llhttp, and HTML escaping: `build/release/ez_bench`. On a 2.3 GHz Xeon ezweb
-parsed the test requests 1.8 to 7 times as fast as llhttp; the figures are on the docs site's
-Testing page ([docs/pages/testing.csp](docs/pages/testing.csp)).
+The rest of the figures, and how they were taken, are on the docs' Testing page
+([docs/pages/testing.csp](docs/pages/testing.csp)).
 
 ## Layout
 
@@ -385,10 +425,10 @@ tests/, fuzz/, bench/  tests, fuzzing and the parser benchmark
    seccomp/Landlock sandboxing of workers, and HTTPS through OpenSSL with the private key held
    in a separate, sandboxed process, using AES-GCM where the processor has AES instructions and
    ChaCha20-Poly1305 where it doesn't (the Raspberry Pi 4).
-5. **Extensibility**: WebSockets, dev-mode reloading and the reverse proxy are built. Still to come:
-   WebAssembly plugins (WAMR).
-6. **Postgres**: the driver is built. Still to come: a benchmark against an equivalent ASP.NET
-   Core app on a Cortex-A72.
+5. **Live updates and extensions**: WebSockets, dev mode and the reverse proxy are built. Still to
+   come: WebAssembly extensions (WAMR).
+6. **Postgres and benchmark**: the PostgreSQL add-on is built, with TLS. Still to come: a benchmark
+   against an equivalent ASP.NET Core app on a Cortex-A72 (Raspberry Pi 4).
 
 ## Licence
 
@@ -404,8 +444,8 @@ source.
 **You may sell what you build with ezweb.** Selling an app or website built with ezweb, being paid
 to build one, or charging to host or support one is not selling ezweb, and the copyright holder
 will not treat it as such. What is ruled out is selling ezweb itself, or something whose value is
-ezweb, such as a renamed copy or a paid ezweb hosting or support service. The [LICENSE](LICENSE) file has the full terms; the documentation's Licence page explains
-them in plain language.
+ezweb, such as a renamed copy or a paid ezweb hosting or support service. The [LICENSE](LICENSE) file
+has the full terms; the documentation's Licence page explains them in plain language.
 
 ezweb includes no code from other projects. Its differential fuzzer and benchmark compare it
 with [llhttp](https://github.com/nodejs/llhttp) (MIT), using the copy installed on your system.
