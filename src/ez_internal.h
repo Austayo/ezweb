@@ -108,7 +108,9 @@ size_t ez_scan_target(const unsigned char *p, size_t n);
 /* How many bytes at the start of p may appear in a header value: tab, space, visible ASCII and
  * bytes from 0x80 up. It stops at CR, LF, NUL, DEL and every other control character. */
 size_t ez_scan_value(const unsigned char *p, size_t n);
-/* How many bytes at the start of p are what header names and methods are made of. */
+/* What header names and methods are made of: 1 for each byte that's allowed. */
+extern const unsigned char ez_tchar[256];
+/* How many bytes at the start of p are. */
 size_t ez_scan_token(const unsigned char *p, size_t n);
 /* How many bytes at the start of p HTML escaping leaves alone: all but & < > " and '. */
 size_t ez_scan_html(const unsigned char *p, size_t n);
@@ -116,6 +118,23 @@ size_t ez_scan_html(const unsigned char *p, size_t n);
 size_t ez_scan_target_scalar(const unsigned char *p, size_t n);
 size_t ez_scan_value_scalar(const unsigned char *p, size_t n);
 size_t ez_scan_html_scalar(const unsigned char *p, size_t n);
+/* Where a header's name and value are, and a request's parts. Offsets are from the start of the head. */
+typedef struct ez_field {
+    uint32_t name_off, name_len, value_off, value_len;
+} ez_field;
+typedef struct ez_head {
+    uint32_t method_len, target_off, target_len;
+    unsigned minor; /* of the version, HTTP/1.x */
+    size_t nfields, max_fields; /* max_fields: how many there's room for in fields */
+    ez_field *fields; /* values with any whitespace around them, but for one space in front */
+} ez_head;
+/* How long the head at the start of p is, up to and including the first empty line; 0 when that isn't there. */
+size_t ez_scan_head_end(const unsigned char *p, size_t n);
+/* Splits the head at the start of s, and returns how long it is, or 0 when there's anything wrong with it: the
+ * parser knows what. s has to end in an empty line, though not necessarily this head's, and after that there
+ * have to be EZ_HEAD_PAD bytes that may be read, whatever they are. */
+enum { EZ_HEAD_PAD = 32 };
+size_t ez_scan_head(const unsigned char *s, ez_head *h);
 /* Which version ez_scan_* use: "avx2", "sse2", "neon" or "none" (plain C). */
 const char *ez_scan_simd(void);
 /* Switches to a version by name, for tests and benchmarks. Returns false, changing nothing, if
@@ -137,9 +156,9 @@ typedef enum ez_parse_status {
 
 typedef struct ez_http_parser {
     ez_limits limits;
-    ez_buf head; /* request target, header names and values, in arrival order */
+    ez_buf head; /* request target, header names and values, in arrival order; or all of the head as it came */
     ez_buf body;
-    /* From url_off up to name_off is the state of one request, cleared by ez_http_parser_next(). */
+    /* From url_off up to fields is the state of one request, cleared by ez_http_parser_next(). */
     size_t url_off, url_len;
     size_t nheaders;
     int state;                /* where in the request the next byte belongs */
@@ -161,8 +180,7 @@ typedef struct ez_http_parser {
     ez_parse_status fail;     /* sticky once the request is refused; NEED_MORE means not refused */
     const char *why;          /* why it was refused, for tests and logs; NULL if it wasn't */
     /* Where each header's name and value are in head. Only the first nheaders are set. */
-    size_t name_off[EZ_MAX_HEADERS], name_len[EZ_MAX_HEADERS];
-    size_t value_off[EZ_MAX_HEADERS], value_len[EZ_MAX_HEADERS];
+    ez_field fields[EZ_MAX_HEADERS];
 } ez_http_parser;
 
 void ez_http_parser_init(ez_http_parser *hp, const ez_limits *limits);

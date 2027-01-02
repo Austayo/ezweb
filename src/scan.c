@@ -1,7 +1,8 @@
 /* Finding where a run of allowed bytes ends, many bytes at a time.
  *
  * Three scans: bytes allowed in a request target and in a header value (http_parser.c), and bytes
- * that HTML escaping leaves alone (util.c). Each has a plain C version and vector versions:
+ * that HTML escaping leaves alone (util.c). And two steps that take a whole head at once: finding
+ * where it ends, and splitting it (scan_head.h). Each has a plain C version and vector versions:
  *   x86-64   SSE2, 16 bytes a step, which every x86-64 processor has; and AVX2, 32 bytes a step,
  *            which most made since about 2015 have. AVX2 is chosen at startup when the processor
  *            and the operating system both support it.
@@ -27,6 +28,28 @@
 #endif
 
 typedef size_t (*scan_fn)(const unsigned char *p, size_t n);
+typedef size_t (*head_fn)(const unsigned char *s, ez_head *h);
+
+/* Token characters (RFC 9110 5.6.2), what methods and header names are made of: letters,
+ * digits and !#$%&'*+-.^_`|~. A unit test checks this table against that list. */
+const unsigned char ez_tchar[256] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* 0x00 */
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* 0x10 */
+    0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, /* 0x20  !"#$%&'()*+,-./ */
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, /* 0x30 0-9 :;<=>? */
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, /* 0x40 @A-O */
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, /* 0x50 P-Z [\]^_ */
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, /* 0x60 `a-o */
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, /* 0x70 p-z {|}~ DEL */
+    /* 0x80-0xFF: none */
+};
+
+/* The same for 16 or 32 bytes at once, by looking up both halves of each: a byte is allowed when what its
+ * low half gives has the bit that its high half stands for. */
+#if defined(EZ_SCAN_X86) || defined(EZ_SCAN_NEON)
+static const uint8_t tchar_low[16] = { 0xe8, 0xfc, 0xf8, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xf8, 0xf8, 0xf4, 0x54, 0xd0, 0x54, 0xf4, 0x70 };
+static const uint8_t tchar_high[16] = { 0, 0, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 0, 0 };
+#endif
 
 /* ---- Plain C ---- */
 
@@ -68,6 +91,79 @@ size_t ez_scan_html_scalar(const unsigned char *p, size_t n)
         i++;
     return i;
 }
+
+size_t ez_scan_token(const unsigned char *p, size_t n)
+{
+    size_t i = 0;
+    while (i < n && ez_tchar[p[i]])
+        i++;
+    return i;
+}
+
+/* (For a head: these stop by themselves. See scan_head.h.) */
+static inline size_t token_run(const unsigned char *p)
+{
+    size_t i = 0;
+    while (ez_tchar[p[i]])
+        i++;
+    return i;
+}
+
+static inline size_t target_run(const unsigned char *p)
+{
+    size_t i = 0;
+    while (target_ok(p[i]))
+        i++;
+    return i;
+}
+
+static inline size_t value_run(const unsigned char *p)
+{
+    size_t i = 0;
+    while (value_ok(p[i]))
+        i++;
+    return i;
+}
+
+#define HEAD_FN   head_scalar
+#define HEAD_ATTR
+#define TOKEN     token_run
+#define TARGET    target_run
+#define VALUE     value_run
+#include "scan_head.h"
+
+static size_t head_end_scalar(const unsigned char *p, size_t n)
+{
+    const unsigned char *at = n ? memmem(p, n, "\r\n\r\n", 4) : NULL;
+    return at ? (size_t)(at - p) + 4 : 0;
+}
+
+#if defined(EZ_SCAN_X86) || defined(EZ_SCAN_NEON)
+static inline bool ends_head(const unsigned char *p)
+{
+    return memcmp(p, "\r\n\r\n", 4) == 0;
+}
+
+/* Looks for a CR with another two bytes on, 16 or 32 places at a time, and then whether it's the real
+ * thing. The last block overlaps the one before. */
+#define HEAD_END(name, attr, step, cr_pairs)                       \
+    attr static size_t name(const unsigned char *p, size_t n)      \
+    {                                                              \
+        if (n < (step) + 3)                                        \
+            return head_end_scalar(p, n);                          \
+        for (size_t i = 0;; i += (step)) {                         \
+            if (i > n - (step) - 3)                                \
+                i = n - (step) - 3;                                \
+            for (uint64_t m = cr_pairs(p + i); m; m &= m - 1) {    \
+                size_t at = i + CR_PAIR_AT(m);                     \
+                if (ends_head(p + at))                             \
+                    return at + 4;                                 \
+            }                                                      \
+            if (i == n - (step) - 3)                               \
+                return 0;                                          \
+        }                                                          \
+    }
+#endif
 
 #if defined(EZ_SCAN_X86)
 
@@ -118,6 +214,52 @@ static inline unsigned html_bad16(__m128i v)
 SCAN_SSE2(target_sse2, target_bad16, ez_scan_target_scalar)
 SCAN_SSE2(value_sse2, value_bad16, ez_scan_value_scalar)
 SCAN_SSE2(html_sse2, html_bad16, ez_scan_html_scalar)
+
+#define CR_PAIR_AT(m) (size_t)__builtin_ctzll(m)
+
+static inline unsigned cr_pairs16(const unsigned char *p)
+{
+    const __m128i cr = _mm_set1_epi8('\r');
+    __m128i a = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(p + 2));
+    return (unsigned)_mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(a, cr), _mm_cmpeq_epi8(b, cr)));
+}
+
+HEAD_END(head_end_sse2, , 16, cr_pairs16)
+
+/* SSE2 can't look things up, so this only knows letters, digits, '-' and '_', which nearly all names are
+ * made of. Where that stops at something else that's allowed, the table carries on. */
+static inline size_t token_run16(const unsigned char *p)
+{
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i letter = _mm_sub_epi8(_mm_or_si128(v, _mm_set1_epi8(0x20)), _mm_set1_epi8('a'));
+    __m128i digit = _mm_sub_epi8(v, _mm_set1_epi8('0'));
+    __m128i ok = _mm_or_si128(_mm_or_si128(le16(letter, _mm_set1_epi8(25)), le16(digit, _mm_set1_epi8(9))),
+                              _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('-')), _mm_cmpeq_epi8(v, _mm_set1_epi8('_'))));
+    unsigned bad = ~(unsigned)_mm_movemask_epi8(ok) & 0xffffu;
+    size_t i = bad ? (size_t)__builtin_ctz(bad) : 16;
+    return ez_tchar[p[i]] ? i + token_run(p + i) : i;
+}
+
+#define RUN16(name, bad16)                                                               \
+    static inline size_t name(const unsigned char *p)                                    \
+    {                                                                                    \
+        for (size_t i = 0;; i += 16) {                                                   \
+            unsigned bad = bad16(_mm_loadu_si128((const __m128i *)(const void *)(p + i))); \
+            if (bad)                                                                     \
+                return i + (size_t)__builtin_ctz(bad);                                   \
+        }                                                                                \
+    }
+
+RUN16(target_run16, target_bad16)
+RUN16(value_run16, value_bad16)
+
+#define HEAD_FN   head_sse2
+#define HEAD_ATTR
+#define TOKEN     token_run16
+#define TARGET    target_run16
+#define VALUE     value_run16
+#include "scan_head.h"
 
 /* ---- AVX2 ----
  * The same tests 32 bytes at a time. These functions are compiled for AVX2 whatever the build's
@@ -172,6 +314,47 @@ SCAN_AVX2(target_avx2, target_bad32, target_sse2)
 SCAN_AVX2(value_avx2, value_bad32, value_sse2)
 SCAN_AVX2(html_avx2, html_bad32, html_sse2)
 
+AVX2 static inline uint32_t cr_pairs32(const unsigned char *p)
+{
+    const __m256i cr = _mm256_set1_epi8('\r');
+    __m256i a = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    __m256i b = _mm256_loadu_si256((const __m256i *)(const void *)(p + 2));
+    return (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(a, cr), _mm256_cmpeq_epi8(b, cr)));
+}
+
+HEAD_END(head_end_avx2, AVX2, 32, cr_pairs32)
+
+AVX2 static inline uint32_t token_bad32(__m256i v)
+{
+    const __m256i low = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)tchar_low));
+    const __m256i high = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)tchar_high));
+    __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), _mm256_set1_epi8(0x0f));
+    /* (For bytes from 0x80 up the first gives 0.) */
+    __m256i both = _mm256_and_si256(_mm256_shuffle_epi8(low, v), _mm256_shuffle_epi8(high, hi));
+    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(both, _mm256_setzero_si256()));
+}
+
+#define RUN32(name, bad32)                                                                    \
+    AVX2 static inline size_t name(const unsigned char *p)                                    \
+    {                                                                                         \
+        for (size_t i = 0;; i += 32) {                                                        \
+            uint32_t bad = bad32(_mm256_loadu_si256((const __m256i *)(const void *)(p + i))); \
+            if (bad)                                                                          \
+                return i + (size_t)__builtin_ctz(bad);                                        \
+        }                                                                                     \
+    }
+
+RUN32(token_run32, token_bad32)
+RUN32(target_run32, target_bad32)
+RUN32(value_run32, value_bad32)
+
+#define HEAD_FN   head_avx2
+#define HEAD_ATTR AVX2
+#define TOKEN     token_run32
+#define TARGET    target_run32
+#define VALUE     value_run32
+#include "scan_head.h"
+
 #elif defined(EZ_SCAN_NEON)
 
 /* ---- NEON ---- */
@@ -219,22 +402,64 @@ SCAN_NEON(target_neon, target_bad16, ez_scan_target_scalar)
 SCAN_NEON(value_neon, value_bad16, ez_scan_value_scalar)
 SCAN_NEON(html_neon, html_bad16, ez_scan_html_scalar)
 
+/* One nibble per byte, as above, so the place is the bit's number over 4. */
+#define CR_PAIR_AT(m) ((size_t)__builtin_ctzll(m) >> 2)
+
+static inline uint64_t cr_pairs16(const unsigned char *p)
+{
+    const uint8x16_t cr = vdupq_n_u8('\r');
+    uint8x16_t both = vandq_u8(vceqq_u8(vld1q_u8(p), cr), vceqq_u8(vld1q_u8(p + 2), cr));
+    uint8x8_t nibbles = vshrn_n_u16(vreinterpretq_u16_u8(both), 4);
+    return vget_lane_u64(vreinterpret_u64_u8(nibbles), 0) & 0x1111111111111111u;
+}
+
+HEAD_END(head_end_neon, , 16, cr_pairs16)
+
+static inline uint8x16_t token_bad16(uint8x16_t v)
+{
+    uint8x16_t a = vqtbl1q_u8(vld1q_u8(tchar_low), vandq_u8(v, vdupq_n_u8(0x0f)));
+    uint8x16_t b = vqtbl1q_u8(vld1q_u8(tchar_high), vshrq_n_u8(v, 4));
+    return vceqzq_u8(vandq_u8(a, b));
+}
+
+#define RUN16(name, bad16)                                     \
+    static inline size_t name(const unsigned char *p)          \
+    {                                                          \
+        for (size_t i = 0;; i += 16) {                         \
+            size_t at = first_set(bad16(vld1q_u8(p + i)));     \
+            if (at < 16)                                       \
+                return i + at;                                 \
+        }                                                      \
+    }
+
+RUN16(token_run16, token_bad16)
+RUN16(target_run16, target_bad16)
+RUN16(value_run16, value_bad16)
+
+#define HEAD_FN   head_neon
+#define HEAD_ATTR
+#define TOKEN     token_run16
+#define TARGET    target_run16
+#define VALUE     value_run16
+#include "scan_head.h"
+
 #endif
 
 /* ---- Choosing a version ---- */
 
 typedef struct scan_impl {
     const char *name;
-    scan_fn target, value, html;
+    scan_fn target, value, html, head_end;
+    head_fn head;
 } scan_impl;
 
 static const scan_impl impls[] = {
-    { "none", ez_scan_target_scalar, ez_scan_value_scalar, ez_scan_html_scalar },
+    { "none", ez_scan_target_scalar, ez_scan_value_scalar, ez_scan_html_scalar, head_end_scalar, head_scalar },
 #if defined(EZ_SCAN_X86)
-    { "sse2", target_sse2, value_sse2, html_sse2 },
-    { "avx2", target_avx2, value_avx2, html_avx2 },
+    { "sse2", target_sse2, value_sse2, html_sse2, head_end_sse2, head_sse2 },
+    { "avx2", target_avx2, value_avx2, html_avx2, head_end_avx2, head_avx2 },
 #elif defined(EZ_SCAN_NEON)
-    { "neon", target_neon, value_neon, html_neon },
+    { "neon", target_neon, value_neon, html_neon, head_end_neon, head_neon },
 #endif
 };
 
@@ -291,4 +516,14 @@ size_t ez_scan_value(const unsigned char *p, size_t n)
 size_t ez_scan_html(const unsigned char *p, size_t n)
 {
     return active->html(p, n);
+}
+
+size_t ez_scan_head_end(const unsigned char *p, size_t n)
+{
+    return active->head_end(p, n);
+}
+
+size_t ez_scan_head(const unsigned char *s, ez_head *h)
+{
+    return active->head(s, h);
 }

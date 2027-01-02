@@ -86,7 +86,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < 1)
         return 0;
-    size_t step = (size_t)data[0] % 64 + 1;
+    size_t step = data[0] < 128 ? (size_t)data[0] % 64 + 1 : size; /* or all at once, as most requests come */
     const char *in = (const char *)data + 1;
     size--;
 

@@ -12,10 +12,13 @@
  *   - only HTTP/1.0 and HTTP/1.1, and only the methods in the table below
  *
  * Bytes may arrive split anywhere, even one at a time: `state` records where the next byte
- * belongs. The request target and header values, the longest parts of a request, are checked with
- * ez_scan_* (scan.c), which use SIMD where the processor has it, and each run is copied into the
- * head buffer once. Parsing stops at the end of each request, so a pipelined request behind it
- * waits until this one has been answered. */
+ * belongs. But nearly always a request's whole head comes in one read, and then whole_head() takes
+ * it at once, several times as fast. It only ever takes what's right: a head with anything wrong or
+ * unusual about it goes through the states below like one that comes in pieces, and they alone say
+ * what's refused, and why. The tests and the fuzzer check that the two agree.
+ *
+ * Both use SIMD where the processor has it (scan.c). Parsing stops at the end of each request, so a
+ * pipelined request behind it waits until this one has been answered. */
 #include "ez_internal.h"
 
 #include <stddef.h>
@@ -77,25 +80,6 @@ static const struct {
 #undef M
 enum { M_CONNECT = 7 };
 
-/* Token characters (RFC 9110 5.6.2), what methods and header names are made of: letters,
- * digits and !#$%&'*+-.^_`|~. A unit test checks this table against that list. */
-static const unsigned char tchar_table[256] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* 0x00 */
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* 0x10 */
-    0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, /* 0x20  !"#$%&'()*+,-./ */
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, /* 0x30 0-9 :;<=>? */
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, /* 0x40 @A-O */
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, /* 0x50 P-Z [\]^_ */
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, /* 0x60 `a-o */
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, /* 0x70 p-z {|}~ DEL */
-    /* 0x80-0xFF: none */
-};
-
-static inline bool is_tchar(unsigned char c)
-{
-    return tchar_table[c] != 0;
-}
-
 static inline int hex_digit(unsigned char c)
 {
     if (c >= '0' && c <= '9')
@@ -106,19 +90,16 @@ static inline int hex_digit(unsigned char c)
     return -1;
 }
 
-size_t ez_scan_token(const unsigned char *p, size_t n)
+static inline bool is_ows(char c)
 {
-    size_t i = 0;
-    while (i < n && is_tchar(p[i]))
-        i++;
-    return i;
+    return c == ' ' || c == '\t';
 }
 
 static ez_str trim_ows(const char *s, size_t len)
 {
-    while (len && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+    while (len && is_ows(s[len - 1]))
         len--;
-    while (len && (s[0] == ' ' || s[0] == '\t')) {
+    while (len && is_ows(s[0])) {
         s++;
         len--;
     }
@@ -221,17 +202,24 @@ static void connection_options(ez_http_parser *hp, ez_str raw)
 }
 
 /* A header line has ended: trim the value and act on the headers that affect parsing. */
-static ez_parse_status field_done(ez_http_parser *hp)
+static ez_parse_status field_done(ez_http_parser *hp, ez_field *f)
 {
-    size_t i = hp->nheaders - 1;
+    /* The first letters of the names below, by their length: few others get past this. */
+    static const char first[18] = { [4] = 'h', [6] = 'e', [7] = 'u', [10] = 'c', [14] = 'c', [17] = 't' };
+    const ez_str raw = { hp->head.data + f->value_off, f->value_len };
+    ez_str v = raw;
     /* The headers that frame the body may not end in whitespace (llhttp refuses a trailing tab
-     * there, and no real client sends either). */
-    ez_str raw = { hp->head.data + hp->value_off[i], hp->value_len[i] };
-    bool trailing_ws = raw.len && (raw.ptr[raw.len - 1] == ' ' || raw.ptr[raw.len - 1] == '\t');
-    ez_str v = trim_ows(raw.ptr, raw.len);
-    hp->value_off[i] = (size_t)(v.ptr - hp->head.data);
-    hp->value_len[i] = v.len;
-    ez_str name = { hp->head.data + hp->name_off[i], hp->name_len[i] };
+     * there, and no real client sends either). One that's nothing else is empty, which they may not be either. */
+    bool trailing_ws = raw.len && is_ows(raw.ptr[raw.len - 1]);
+    if (raw.len && (trailing_ws || is_ows(raw.ptr[0]))) {
+        v = trim_ows(raw.ptr, raw.len);
+        trailing_ws = trailing_ws && v.len > 0;
+        f->value_off = (uint32_t)(v.ptr - hp->head.data);
+        f->value_len = (uint32_t)v.len;
+    }
+    const ez_str name = { hp->head.data + f->name_off, f->name_len };
+    if (name.len >= sizeof first || first[name.len] != (name.ptr[0] | 0x20))
+        return EZ_PARSE_NEED_MORE;
 
     switch (name.len) {
     case 4:
@@ -271,6 +259,14 @@ static ez_parse_status field_done(ez_http_parser *hp)
         break;
     }
     return EZ_PARSE_NEED_MORE;
+}
+
+static int find_method(const char *name, size_t n)
+{
+    for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++)
+        if (methods[i].len == n && memcmp(methods[i].name, name, n) == 0)
+            return (int)i;
+    return -1;
 }
 
 /* Trailers arrive after the body, too late to frame or route the request (RFC 9110 6.5.1); one
@@ -315,9 +311,11 @@ void ez_http_parser_init(ez_http_parser *hp, const ez_limits *limits)
 {
     memset(hp, 0, sizeof *hp);
     hp->limits = *limits;
+    if (hp->limits.max_header_bytes > INT32_MAX) /* places in the head are 32 bits */
+        hp->limits.max_header_bytes = INT32_MAX;
     if (hp->limits.max_headers > EZ_MAX_HEADERS)
         hp->limits.max_headers = EZ_MAX_HEADERS;
-    ez_buf_init(&hp->head, limits->max_header_bytes);
+    ez_buf_init(&hp->head, hp->limits.max_header_bytes);
     ez_buf_init(&hp->body, limits->max_body_bytes);
     hp->method = -1;
 }
@@ -326,6 +324,63 @@ void ez_http_parser_free(ez_http_parser *hp)
 {
     ez_buf_free(&hp->head);
     ez_buf_free(&hp->body);
+}
+
+static inline bool is_crlf(const unsigned char *p, const unsigned char *end)
+{
+    return end - p >= 2 && p[0] == '\r' && p[1] == '\n';
+}
+
+/* The line with a chunk's size has ended: on to its data, or to the trailers after the last one. */
+static bool chunk_begins(ez_http_parser *hp)
+{
+    if (hp->remaining == 0) {
+        hp->state = S_TRAILER_START;
+        return true;
+    }
+    /* Refuse a chunk that can't fit before reading it. */
+    if (hp->remaining > hp->limits.max_body_bytes - hp->body.len) {
+        fail(hp, EZ_PARSE_BODY_TOO_LARGE, "body over the limit");
+        return false;
+    }
+    hp->state = S_CHUNK_DATA;
+    return true;
+}
+
+/* When all of a head is there, and there's nothing wrong with how it's written, reads it at once. Returns how
+ * long it was, or 0: then nothing has changed, and it goes the long way. What its headers say together can
+ * still be refused here, by the same functions in the same order. */
+static size_t whole_head(ez_http_parser *hp, const unsigned char *p, size_t avail)
+{
+    /* Most requests have no body, and then what's there ends with the head. Otherwise look for where it does. */
+    size_t n = avail;
+    if (n < 4 || memcmp(p + n - 4, "\r\n\r\n", 4) != 0)
+        n = ez_scan_head_end(p, avail);
+    /* (The limit is on the target, names and values. This counts all of it, and what it doesn't like may be fine.) */
+    if (n == 0 || ez_buf_reserve(&hp->head, n + EZ_HEAD_PAD) != 0)
+        return 0;
+    char *const s = hp->head.data;
+    memcpy(s, p, n);
+    memset(s + n, 0, EZ_HEAD_PAD);
+    ez_head h = { .max_fields = hp->limits.max_headers, .fields = hp->fields };
+    n = ez_scan_head((const unsigned char *)s, &h);
+    if (n == 0)
+        return 0;
+    const int method = find_method(s, h.method_len);
+    if (method < 0)
+        return 0;
+    hp->head.len = n;
+    hp->in_message = true;
+    hp->method = method;
+    hp->http_minor = h.minor;
+    hp->url_off = h.target_off;
+    hp->url_len = h.target_len;
+    hp->nheaders = h.nfields;
+    for (size_t i = 0; i < h.nfields; i++)
+        if (field_done(hp, &hp->fields[i]) != EZ_PARSE_NEED_MORE)
+            return n;
+    (void)head_done(hp);
+    return n;
 }
 
 ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t len, size_t *consumed)
@@ -338,6 +393,11 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
 
     const unsigned char *const start = (const unsigned char *)data;
     const unsigned char *p = start, *const end = start + len;
+    if (hp->state == S_START) {
+        p += whole_head(hp, p, len);
+        if (hp->fail != EZ_PARSE_NEED_MORE)
+            return hp->fail;
+    }
     while (p < end && !hp->done) {
         const unsigned char c = *p;
         const size_t avail = (size_t)(end - p);
@@ -349,7 +409,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
                 p++;
                 break;
             }
-            if (!is_tchar(c))
+            if (!ez_tchar[c])
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "the request line doesn't start with a method");
             hp->in_message = true;
             hp->state = S_METHOD;
@@ -364,12 +424,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
 
         case S_METHOD:
             if (c == ' ') {
-                for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++) {
-                    if (methods[i].len == hp->ntok && memcmp(methods[i].name, hp->tok, hp->ntok) == 0) {
-                        hp->method = (int)i;
-                        break;
-                    }
-                }
+                hp->method = find_method(hp->tok, hp->ntok);
                 if (hp->method < 0)
                     return fail(hp, EZ_PARSE_BAD_REQUEST, "unknown method");
                 hp->url_off = hp->head.len;
@@ -377,7 +432,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
                 p++;
                 break;
             }
-            if (!is_tchar(c))
+            if (!ez_tchar[c])
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "bad byte in the request line");
             if (hp->ntok == sizeof hp->tok - 1)
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "unknown method");
@@ -434,15 +489,11 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             }
             if (c == ' ' || c == '\t')
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "folded header line");
-            if (!is_tchar(c))
+            if (!ez_tchar[c])
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "bad byte at the start of a header line");
             if (hp->nheaders >= hp->limits.max_headers)
                 return fail(hp, EZ_PARSE_HEADERS_TOO_LARGE, "too many headers");
-            hp->name_off[hp->nheaders] = hp->head.len;
-            hp->name_len[hp->nheaders] = 0;
-            hp->value_off[hp->nheaders] = 0;
-            hp->value_len[hp->nheaders] = 0;
-            hp->nheaders++;
+            hp->fields[hp->nheaders++] = (ez_field){ .name_off = (uint32_t)hp->head.len };
             hp->state = S_NAME;
             break;
 
@@ -451,12 +502,12 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             if (n) {
                 if (!keep(hp, p, n))
                     return hp->fail;
-                hp->name_len[hp->nheaders - 1] += n;
+                hp->fields[hp->nheaders - 1].name_len += (uint32_t)n;
                 p += n;
                 break;
             }
             if (c == ':') {
-                hp->value_off[hp->nheaders - 1] = hp->head.len;
+                hp->fields[hp->nheaders - 1].value_off = (uint32_t)hp->head.len;
                 hp->state = S_VALUE;
                 p++;
                 break;
@@ -470,7 +521,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             if (n) {
                 if (!keep(hp, p, n))
                     return hp->fail;
-                hp->value_len[hp->nheaders - 1] += n;
+                hp->fields[hp->nheaders - 1].value_len += (uint32_t)n;
                 p += n;
                 break;
             }
@@ -485,7 +536,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             if (c != '\n')
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "CR without LF");
             p++;
-            if (field_done(hp) != EZ_PARSE_NEED_MORE)
+            if (field_done(hp, &hp->fields[hp->nheaders - 1]) != EZ_PARSE_NEED_MORE)
                 return hp->fail;
             hp->state = S_FIELD_START;
             break;
@@ -513,12 +564,18 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
         case S_CHUNK_SIZE: {
             int d = hex_digit(c);
             if (d >= 0) {
-                /* Sixteen hex digits fill 64 bits; more can only be padding or an overflow. */
-                if (hp->chunk_digits == 16)
-                    return fail(hp, EZ_PARSE_BAD_REQUEST, "chunk size too long");
-                hp->remaining = hp->remaining << 4 | (uint64_t)d;
-                hp->chunk_digits++;
-                p++;
+                do {
+                    /* Sixteen hex digits fill 64 bits; more can only be padding or an overflow. */
+                    if (hp->chunk_digits == 16)
+                        return fail(hp, EZ_PARSE_BAD_REQUEST, "chunk size too long");
+                    hp->remaining = hp->remaining << 4 | (uint64_t)d;
+                    hp->chunk_digits++;
+                } while (++p < end && (d = hex_digit(*p)) >= 0);
+                if (is_crlf(p, end)) { /* as the next two states would */
+                    p += 2;
+                    if (!chunk_begins(hp))
+                        return hp->fail;
+                }
                 break;
             }
             if (hp->chunk_digits == 0)
@@ -537,7 +594,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
          * whitespace it tolerates from old senders around ';' and '=' is refused. They are read
          * and thrown away. */
         case S_EXT_NAME_START:
-            if (!is_tchar(c))
+            if (!ez_tchar[c])
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "bad chunk extension name");
             hp->state = S_EXT_NAME;
             break;
@@ -570,7 +627,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
                 p++;
                 break;
             }
-            if (!is_tchar(c))
+            if (!ez_tchar[c])
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "bad chunk extension value");
             hp->state = S_EXT_TOKEN;
             break;
@@ -620,14 +677,8 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             if (c != '\n')
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "CR without LF");
             p++;
-            if (hp->remaining == 0) {
-                hp->state = S_TRAILER_START;
-                break;
-            }
-            /* Refuse a chunk that can't fit before reading it. */
-            if (hp->remaining > hp->limits.max_body_bytes - hp->body.len)
-                return fail(hp, EZ_PARSE_BODY_TOO_LARGE, "body over the limit");
-            hp->state = S_CHUNK_DATA;
+            if (!chunk_begins(hp))
+                return hp->fail;
             break;
 
         case S_CHUNK_DATA:
@@ -636,8 +687,14 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
                 return hp->fail;
             hp->remaining -= n;
             p += n;
-            if (hp->remaining == 0)
-                hp->state = S_CHUNK_DATA_CR;
+            if (hp->remaining > 0)
+                break;
+            hp->state = S_CHUNK_DATA_CR;
+            if (is_crlf(p, end)) { /* as the next two states would */
+                p += 2;
+                hp->chunk_digits = 0;
+                hp->state = S_CHUNK_SIZE;
+            }
             break;
 
         case S_CHUNK_DATA_CR:
@@ -663,7 +720,7 @@ ez_parse_status ez_http_parser_feed(ez_http_parser *hp, const char *data, size_t
             }
             if (c == ' ' || c == '\t')
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "folded trailer line");
-            if (!is_tchar(c))
+            if (!ez_tchar[c])
                 return fail(hp, EZ_PARSE_BAD_REQUEST, "bad byte at the start of a trailer line");
             hp->ntok = 0;
             hp->state = S_TRAILER_NAME;
@@ -741,9 +798,9 @@ bool ez_http_parser_request(ez_http_parser *hp, ez_req *req)
 
     req->nheaders = hp->nheaders;
     for (size_t i = 0; i < hp->nheaders; i++) {
-        req->headers[i].name = (ez_str){ hp->head.data + hp->name_off[i], hp->name_len[i] };
-        req->headers[i].value = hp->value_len[i] ? (ez_str){ hp->head.data + hp->value_off[i], hp->value_len[i] }
-                                                 : (ez_str){ "", 0 };
+        const ez_field *f = &hp->fields[i];
+        req->headers[i].name = (ez_str){ hp->head.data + f->name_off, f->name_len };
+        req->headers[i].value = (ez_str){ hp->head.data + f->value_off, f->value_len };
     }
     req->body = hp->body.len ? (ez_str){ hp->body.data, hp->body.len } : (ez_str){ "", 0 };
 
@@ -767,7 +824,7 @@ void ez_http_parser_next(ez_http_parser *hp)
     /* Clears one request's state, but not the 2 KB of header positions after it: those are
      * always written before they are read. */
     memset((char *)hp + offsetof(ez_http_parser, url_off), 0,
-           offsetof(ez_http_parser, name_off) - offsetof(ez_http_parser, url_off));
+           offsetof(ez_http_parser, fields) - offsetof(ez_http_parser, url_off));
     hp->method = -1;
     /* Keep modest buffers around for the next request; give big ones back. */
     ez_buf_trim(&hp->head, 16 * 1024);

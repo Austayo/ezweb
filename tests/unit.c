@@ -714,6 +714,134 @@ static void test_scan_matches_plain_c(void)
     CHECK(strcmp(ez_scan_simd(), start) == 0);
 }
 
+/* ---- A whole head at once, and in pieces ---- */
+
+/* What the parser makes of in, all at once or a byte at a time, which never has a whole head to go by. In
+ * memory of exactly its size, so that the sanitizers see it when anything reads past the end. */
+static ez_parse_status parse_as(ez_http_parser *hp, const ez_limits *l, const char *in, size_t n, bool whole, size_t *used)
+{
+    char *exact = malloc(n ? n : 1);
+    memcpy(exact, in, n);
+    ez_http_parser_init(hp, l);
+    *used = 0;
+    ez_parse_status st = feed_in_steps(hp, exact, n, whole ? n : 1, used);
+    free(exact);
+    return st;
+}
+
+static bool str_same(ez_str a, ez_str b)
+{
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+/* Whether both ways come to the same, down to the reason when it's refused. */
+static bool same_both_ways(const ez_limits *l, const char *in, size_t n)
+{
+    static ez_http_parser a, b;
+    static ez_req ra, rb;
+    size_t used_a, used_b;
+    ez_parse_status st = parse_as(&a, l, in, n, true, &used_a);
+    bool same = st == parse_as(&b, l, in, n, false, &used_b) && a.fail == b.fail &&
+                (a.why ? b.why && strcmp(a.why, b.why) == 0 : !b.why) && a.in_message == b.in_message;
+    if (same && st == EZ_PARSE_DONE) {
+        bool ok = ez_http_parser_request(&a, &ra);
+        same = used_a == used_b && ok == ez_http_parser_request(&b, &rb) && ra.method == rb.method &&
+               str_same(ra.method_name, rb.method_name) && ra.http_minor == rb.http_minor &&
+               ra.keep_alive == rb.keep_alive && ra.nheaders == rb.nheaders && str_same(ra.body, rb.body) &&
+               ez_http_parser_is_upgrade(&a) == ez_http_parser_is_upgrade(&b) &&
+               a.expect_continue == b.expect_continue && a.chunked == b.chunked &&
+               (!ok || (str_same(ra.target, rb.target) && str_same(ra.path, rb.path) && str_same(ra.query, rb.query)));
+        for (size_t i = 0; same && i < ra.nheaders; i++)
+            same = str_same(ra.headers[i].name, rb.headers[i].name) && str_same(ra.headers[i].value, rb.headers[i].value);
+    }
+    ez_http_parser_free(&a);
+    ez_http_parser_free(&b);
+    return same;
+}
+
+/* A head that comes whole takes a shorter way through the parser (whole_head()). It has to come to the same as
+ * the long way for anything at all, or requests could be smuggled past one of them: so here are some requests
+ * with each of their bytes replaced, left out, or with another one before it. */
+static void test_whole_head(void)
+{
+    static const char *const requests[] = {
+        "GET /jobs/42?x=1 HTTP/1.1\r\nHost: shop\r\nX-Pad:   spaced  \r\nX-Empty:\r\nA_b.c~!: \t1\t\r\n\r\n",
+        "POST /a HTTP/1.1\r\nHost:b\r\nContent-Length: 11\r\nConnection: keep-alive, Upgrade\r\nExpect: 100-continue\r\n\r\nhello\r\n\r\nyou",
+        "PUT /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0A;a=b\r\n0123456789\r\n0\r\nT: v\r\n\r\nGET / HTTP/1.0\r\n\r\n",
+        "GET / HTTP/1.0\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nhost: a-name-that-is-longer-than-one-block-of-32-bytes.example.com\r\n"
+        "A-Header-Name-That-Is-Longer-Than-A-Block: and a value that is longer than one, and than two of them as well\r\n"
+        "Upgrade: h2c\r\nCONNECTION: close\r\n\r\n",
+    };
+    static const unsigned char others[] = "\0\t\n\r !\"/09:;<=AZ[_`az{~\x7f\x80\xff-,?";
+    const size_t nothers = sizeof others - 1;
+    const char *start = ez_scan_simd();
+    const ez_limits l = test_limits();
+    char buf[512];
+    for (size_t k = 0; k < sizeof scan_versions / sizeof scan_versions[0]; k++) {
+        if (!ez_scan_use(scan_versions[k]))
+            continue;
+        int bad = 0;
+        for (size_t r = 0; r < sizeof requests / sizeof requests[0]; r++) {
+            const char *in = requests[r];
+            const size_t n = strlen(in);
+            size_t used;
+            static ez_http_parser hp;
+            CHECK(parse_as(&hp, &l, in, n, true, &used) == EZ_PARSE_DONE);
+            CHECK(hp.head.len >= (size_t)(strstr(in, "\r\n\r\n") - in) + 4); /* it did go the short way, which keeps all of it */
+            ez_http_parser_free(&hp);
+            bad += !same_both_ways(&l, in, n);
+            for (size_t at = 0; at < n; at++) {
+                bad += !same_both_ways(&l, in, at); /* cut short */
+                memcpy(buf, in, at);
+                memcpy(buf + at, in + at + 1, n - at - 1);
+                bad += !same_both_ways(&l, buf, n - 1);
+                for (size_t o = 0; o < nothers; o++) {
+                    memcpy(buf, in, n);
+                    buf[at] = (char)others[o];
+                    bad += !same_both_ways(&l, buf, n);
+                    memcpy(buf + at + 1, in + at, n - at);
+                    bad += !same_both_ways(&l, buf, n + 1);
+                }
+            }
+            /* Values that are empty, or nothing but whitespace. */
+            static const char *const names[] = { "Content-Length", "Transfer-Encoding", "Connection", "Host", "Expect", "Upgrade", "X" };
+            static const char *const values[] = { "", " ", "\t", "  ", " \t ", " 0", "0 ", " 0\t", " close\t", "\tkeep-alive" };
+            for (size_t i = 0; r == 0 && i < sizeof names / sizeof names[0]; i++) {
+                for (size_t v = 0; v < sizeof values / sizeof values[0]; v++) {
+                    int m = snprintf(buf, sizeof buf, "POST / HTTP/1.1\r\n%s:%s\r\n\r\n", names[i], values[v]);
+                    bad += !same_both_ways(&l, buf, (size_t)m);
+                }
+            }
+            /* Around every limit. */
+            for (size_t max = 0; max < n + 2 * EZ_HEAD_PAD; max++) {
+                ez_limits tight = { .max_header_bytes = max, .max_body_bytes = 1024, .max_headers = 16 };
+                bad += !same_both_ways(&tight, in, n);
+                tight = (ez_limits){ .max_header_bytes = 4096, .max_body_bytes = max, .max_headers = max % 7 };
+                bad += !same_both_ways(&tight, in, n);
+            }
+        }
+        CHECK(bad == 0);
+
+        /* Where a head ends: for every length, in input that's mostly line ends. */
+        bad = 0;
+        for (int round = 0; round < 20000; round++) {
+            size_t n = rng() % 120;
+            unsigned char *p = malloc(n ? n : 1);
+            for (size_t i = 0; i < n; i++)
+                p[i] = (unsigned char)(rng() % 7 == 0 ? 'x' : i % 2 ? '\n' : '\r');
+            if (round % 2)
+                for (size_t i = 0; i < n; i++)
+                    p[i] = rng() % 3 ? p[i] : 'x';
+            const unsigned char *e = n ? memmem(p, n, "\r\n\r\n", 4) : NULL;
+            bad += ez_scan_head_end(p, n) != (e ? (size_t)(e - p) + 4 : 0);
+            free(p);
+        }
+        CHECK(bad == 0);
+    }
+    CHECK(ez_scan_use(start));
+}
+
 static void naive_escape(ez_buf *b, const char *s, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
@@ -1456,6 +1584,7 @@ int main(void)
     RUN(test_parse_header_name_bytes);
     RUN(test_scan_matches_plain_c);
     RUN(test_each_scan_version);
+    RUN(test_whole_head);
     RUN(test_response_parser);
     RUN(test_proxy_setup);
     RUN(test_query);
