@@ -60,6 +60,7 @@ target_link_libraries(myapp PRIVATE ez ez_flags)   <span class="c"># ez_flags: w
 file(GLOB_RECURSE PAGES CONFIGURE_DEPENDS pages/*.csp)
 ez_add_pages(myapp BASE pages REGISTER app_pages_register PAGES ${PAGES})</code></pre>
 <p><code>ez_add_pages</code> runs the page compiler, <code>ez_cspc</code>, over every page and adds the generated C file to the program. The generated file defines <code>app_pages_register()</code>, which adds a route for every page.</p>
+<p><code>ez_flags</code> also turns warnings into errors (<code>-DEZ_WERROR=OFF</code> leaves them warnings). So a handler that doesn't use one of its arguments has to say so, with <code>(void)ctx;</code> for example. The samples in this guide leave that out.</p>
 
 <span class="file">src/main.c</span>
 <pre><code><span class="k">#include</span> &lt;ez/ez.h&gt;
